@@ -3,9 +3,15 @@
 // A render covers a range of bars and starts at beat 0. Every track's program
 // change comes first, so a render played from anywhere sets up its sounds.
 // A clip longer than its pattern loops the pattern; notes are cut at the end
-// of their clip and of the range.
+// of their clip and of the range. A clip's automation becomes CC messages
+// along its ramps, and every automated CC is first set to its value where the
+// render starts, so playing from anywhere (or looping) sounds the same each time.
 
+import { type Point, valueAt } from './automation.ts';
 import { beatsPerBar, type Song, type SongDraft } from './song.ts';
+
+/** How finely a ramp is followed, in beats; a CC is only sent when its 0-127 value changes. */
+const CC_STEP = 1 / 16;
 
 export interface RenderEvent {
   /** Beats from the start of the render. */
@@ -40,29 +46,61 @@ export function renderSong(song: Song | SongDraft, range: Range, defaultPort: st
   if (end <= start) return { events: [], length: 0 };
 
   const programs: RenderEvent[] = [];
-  const notes: RenderEvent[] = [];
+  const chase: RenderEvent[] = [];
+  const timed: { event: RenderEvent; order: number }[] = [];
   for (const track of song.tracks) {
     const ch = track.channel - 1;
     const out = track.port ?? defaultPort;
     programs.push({ beat: 0, out, data: [0xc0 | ch, track.program] });
+    /** This track's automation per CC in song time, to know each CC's value where the render starts. */
+    const lanes = new Map<number, Point[]>();
     for (const clip of track.clips) {
-      const pattern = song.patterns.find((p) => p.id === clip.pattern);
-      if (!pattern || pattern.lengthBeats <= 0) continue;
       const clipStart = (clip.bar - 1) * bpb;
       const clipEnd = clipStart + clip.bars * bpb;
+      for (const lane of clip.automation ?? []) {
+        const points = lane.points.map((p) => ({ beat: clipStart + p.beat, value: p.value })).filter((p) => p.beat <= clipEnd + 1e-9);
+        lanes.set(lane.cc, [...(lanes.get(lane.cc) ?? []), ...points]);
+        for (const e of ccRamp(points, clipEnd)) {
+          if (e.beat >= start && e.beat < end) timed.push({ event: { beat: e.beat - start, out, data: [0xb0 | ch, lane.cc, e.value] }, order: 0 });
+        }
+      }
+      const pattern = song.patterns.find((p) => p.id === clip.pattern);
+      if (!pattern || pattern.lengthBeats <= 0) continue;
       if (clipEnd <= start || clipStart >= end) continue;
       for (let loop = clipStart; loop < clipEnd; loop += pattern.lengthBeats) {
         for (const n of pattern.notes) {
           const at = loop + n.start;
           if (at >= clipEnd || at < start || at >= end) continue;
           const duration = Math.min(n.duration, clipEnd - at, end - at);
-          notes.push({ beat: at - start, out, data: [0x90 | ch, n.pitch, n.velocity], duration });
+          timed.push({ event: { beat: at - start, out, data: [0x90 | ch, n.pitch, n.velocity], duration }, order: 1 });
         }
       }
     }
+    for (const [cc, points] of lanes) {
+      const value = valueAt([...points].sort((a, b) => a.beat - b.beat), start);
+      if (value !== undefined) chase.push({ beat: 0, out, data: [0xb0 | ch, cc, Math.round(value)] });
+    }
   }
-  notes.sort((a, b) => a.beat - b.beat);
-  return { events: [...programs, ...notes], length: end - start };
+  // In time order; at the same moment, controllers before notes, so a note starts with its sound set.
+  timed.sort((a, b) => a.event.beat - b.event.beat || a.order - b.order);
+  return { events: [...programs, ...chase, ...timed.map((t) => t.event)], length: end - start };
+}
+
+/** A lane's points as CC values along the way: one wherever the rounded value changes, up to the clip's end. */
+function ccRamp(points: readonly Point[], clipEnd: number): Point[] {
+  const out: Point[] = [];
+  let last: number | undefined;
+  const emit = (beat: number, value: number) => {
+    const v = Math.max(0, Math.min(127, Math.round(value)));
+    if (v !== last && beat <= clipEnd + 1e-9) out.push({ beat, value: v });
+    last = v;
+  };
+  points.forEach((p, i) => {
+    const prev = points[i - 1];
+    if (prev) for (let t = prev.beat + CC_STEP; t < p.beat - 1e-9; t += CC_STEP) emit(t, valueAt([prev, p], t)!);
+    emit(p.beat, p.value);
+  });
+  return out;
 }
 
 /** Every output a song plays to: the default and each track's own. */

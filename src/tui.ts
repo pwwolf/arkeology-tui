@@ -221,7 +221,9 @@ class SongPanel implements Component {
           return gray(Array.from({ length: run.cols }, () => '·'.padEnd(l.colWidth)).join(''));
         }
         const colour = PATTERN_COLOURS[(Number(run.clip.pattern.slice(1)) - 1) % PATTERN_COLOURS.length] ?? ((x: string) => x);
-        const label = clipLabel(chars, run.clip.pattern, names.get(run.clip.pattern) ?? '');
+        // "p2~": this clip carries automation.
+        const id = run.clip.automation?.length ? `${run.clip.pattern}~` : run.clip.pattern;
+        const label = clipLabel(chars, id, names.get(run.clip.pattern) ?? '');
         // Keep the gap before the next clip uncoloured, so neighbouring clips read as two.
         return chars >= 3 ? colour(label.slice(0, -1)) + ' ' : colour(label);
       });

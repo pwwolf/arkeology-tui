@@ -38,11 +38,27 @@ export const Pattern = Schema.Struct({
   track: Schema.optional(Bar),
 });
 
+/**
+ * A controller (CC) changing over time, sent on its track's channel. Points
+ * are timed in beats from the start of their clip, so the automation moves
+ * with the clip; between points the value goes in a straight line, and after
+ * the last it stays.
+ */
+export const Lane = Schema.Struct({
+  /** 0-119: 120 and above are MIDI channel-mode messages. */
+  cc: Schema.Int.check(between(0, 119)),
+  /** What the CC drives, e.g. "resonance", for people and the model. */
+  label: Schema.optional(Schema.String),
+  points: Schema.Array(Schema.Struct({ beat: Beats, value: Midi7 })),
+});
+
 export const Clip = Schema.Struct({
   pattern: Schema.String,
   bar: Bar,
   /** Length in bars; longer than the pattern loops it. */
   bars: Bar,
+  /** Controller changes during this placement of the pattern, not the pattern itself. */
+  automation: Schema.optional(Schema.Array(Lane)),
 });
 
 export const Track = Schema.Struct({
@@ -73,6 +89,7 @@ export const Song = Schema.Struct({
 export type Note = typeof Note.Type;
 export type Pattern = typeof Pattern.Type;
 export type Clip = typeof Clip.Type;
+export type Lane = typeof Lane.Type;
 export type Track = typeof Track.Type;
 export type Song = typeof Song.Type;
 /** The working copy an edit changes. */
@@ -421,7 +438,12 @@ export function describeSong(song: Song | SongDraft): string {
   ];
   if (!song.tracks.length) lines.push('  (none)');
   for (const t of song.tracks) {
-    const clips = t.clips.map((c) => `${c.pattern} at bar ${c.bar}${c.bars > 1 ? `-${c.bar + c.bars - 1}` : ''}`).join(', ');
+    const clips = t.clips
+      .map((c) => {
+        const lanes = c.automation?.length ? ` (automating ${c.automation.map((l) => (l.label ? `${l.label} CC ${l.cc}` : `CC ${l.cc}`)).join(', ')})` : '';
+        return `${c.pattern} at bar ${c.bar}${c.bars > 1 ? `-${c.bar + c.bars - 1}` : ''}${lanes}`;
+      })
+      .join(', ');
     const sound = isDrumTrack(t) ? `drums, ${soundName(t)} (program ${t.program})` : `${soundName(t)} (program ${t.program})`;
     const port = t.port ? ` · output "${t.port}"` : '';
     lines.push(`  ${t.number}. ${t.name} · ${sound} · channel ${t.channel}${port}${clips ? ` · ${clips}` : ''}`);

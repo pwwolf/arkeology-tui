@@ -65,3 +65,25 @@ test('one pattern on its own, on the sound of the track that plays it', () => {
   ]);
   assert.deepEqual(renderPattern(song(), 'nope', 'synth'), { events: [], length: 0 });
 });
+
+test("a clip's automation plays as CC messages, and every CC starts at its value there", () => {
+  const s = song();
+  // p1 on track 1 in bars 2-3; CC 21 rises 0 → 64 over bar 2's first 2 beats, then holds.
+  s.tracks[0].clips[0].automation = [{ cc: 21, label: 'resonance', points: [{ beat: 0, value: 0 }, { beat: 2, value: 64 }] }];
+  const r = renderSong(s, { fromBar: 1 }, 'synth');
+  const ccs = r.events.filter((e) => (e.data[0] & 0xf0) === 0xb0);
+  // Before the clip starts, the CC is set to where its automation begins.
+  assert.deepEqual(ccs[0], { beat: 0, out: 'synth', data: [0xb1, 21, 0] });
+  const ramp = ccs.slice(1).map((e) => [e.beat, e.data[2]]);
+  assert.deepEqual(ramp[0], [4, 0]);
+  assert.deepEqual(ramp.at(-1), [6, 64]);
+  assert.equal(ramp.length, 33); // a step every 1/16 beat, each value different
+  assert.ok(ramp.every(([, v], i) => i === 0 || v > ramp[i - 1][1]));
+  // At the clip's first beat, the CC goes before the note.
+  const at4 = r.events.filter((e) => e.beat === 4).map((e) => e.data[0] & 0xf0);
+  assert.deepEqual(at4, [0xb0, 0x90]);
+
+  // Played from bar 3 (beat 8), the CC is already at 64.
+  const later = renderSong(s, { fromBar: 3 }, 'synth');
+  assert.deepEqual(later.events.filter((e) => (e.data[0] & 0xf0) === 0xb0), [{ beat: 0, out: 'synth', data: [0xb1, 21, 64] }]);
+});

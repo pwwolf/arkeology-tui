@@ -172,3 +172,26 @@ test("the next turn's request carries no encrypted reasoning from earlier turns"
   assert.match(JSON.stringify(page.items), /from-azure/);
   await harness.close(context);
 });
+
+test('"in bar 2, raise the resonance on track 2 over 4 bars", then move the clip', async () => {
+  const { harness, turn, song, results } = await open();
+  await turn('setup', [
+    ['set_track', { track: 2, program: 38 }],
+    ['create_pattern', { name: 'bass', lengthBeats: 4, track: 2, notes: [{ pitch: 'C2', start: 0, duration: 1 }] }],
+    ['place_pattern', { pattern: 'p1', bar: 1, bars: 3 }],
+    ['place_pattern', { pattern: 'p1', bar: 4, bars: 4 }],
+  ]);
+  await turn('in measure 2, raise the resonance on track 2 by 50% over the next 4 bars', [
+    ['set_automation', { track: 2, cc: 21, label: 'resonance', points: [{ bar: 2, value: 64 }, { bar: 6, value: 127 }] }],
+  ]);
+  const r = await results();
+  assert.equal(r.at(-1)!.text, 'Track 2, CC 21 (resonance): 64 → 127 from bar 2 to bar 6, on p1 at bars 1-3 and p1 at bars 4-7.');
+  const [first, second] = (await song()).tracks[0].clips;
+  assert.deepEqual(first.automation, [{ cc: 21, label: 'resonance', points: [{ beat: 4, value: 64 }, { beat: 12, value: 96 }] }]);
+  assert.deepEqual(second.automation, [{ cc: 21, label: 'resonance', points: [{ beat: 0, value: 96 }, { beat: 8, value: 127 }] }]);
+
+  await turn('move the second one to bar 9', [['move_clip', { track: 2, bar: 4, toBar: 9 }]]);
+  assert.equal((await results()).at(-1)!.text, 'Moved p1 to track 2 at bars 9-12, with its automation (resonance (CC 21)).');
+  assert.deepEqual((await song()).tracks[0].clips[1], { pattern: 'p1', bar: 9, bars: 4, automation: second.automation });
+  await harness.close(context);
+});

@@ -15,6 +15,7 @@ import { defineDoc, defineExtension, defineTool, GenerationTask, hook, section }
 import { dropEarlierReasoning } from './reasoning.ts';
 import type { ConversationId, TaskId, ToolExecutionApi } from '@earendil-works/pi-durable';
 import { Effect, Result, Schema } from 'effect';
+import { clearAutomation, describeAutomation, moveClip, setAutomation } from './automation.ts';
 import { DRUM_NAMES, GM_DRUM_KITS, findSounds, soundName } from './gm.ts';
 import {
   Bar,
@@ -331,6 +332,60 @@ const removeClipsTool = songTool({
   run: (song, input) => Effect.map(removeClips(song, input.track, input.fromBar, input.toBar), (n) => `Removed ${n} clip(s).`),
 });
 
+// ---------------------------------------------------------------- automation
+
+const PointIn = Schema.Struct({
+  bar: describe(Bar, 'Bar, from 1'),
+  beat: opt(Schema.Finite.check(Schema.isGreaterThanOrEqualTo(1)), 'Beat in the bar, from 1 (default 1); fractions are fine'),
+  value: describe(Midi7, 'CC value 0-127'),
+});
+
+const setAutomationTool = songTool({
+  name: 'set_automation',
+  description:
+    "Change a MIDI CC over time on a track, e.g. a filter sweep or a resonance rise: a straight line through the points, then it holds. It belongs to the clips it plays over (moving a clip takes it along; other places the pattern plays don't get it), and a ramp over several clips is split between them. It replaces what that CC did there before. Values are CC 0-127; see the guide for turning a synth parameter into a CC.",
+  input: Schema.Struct({
+    track: TrackNumber,
+    cc: describe(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 119 })), 'CC number 0-119'),
+    label: opt(Schema.String, 'What it drives, e.g. "resonance"'),
+    points: describe(Schema.Array(PointIn), 'Where the value is what: two points make a ramp, e.g. bar 2 → 64 and bar 6 → 127'),
+  }),
+  run: (song, input) => setAutomation(song, input),
+});
+
+const clearAutomationTool = songTool({
+  name: 'clear_automation',
+  description: 'Remove automation from a track: one CC or all, in a range of bars or everywhere.',
+  input: Schema.Struct({
+    track: TrackNumber,
+    cc: opt(Schema.Int, 'Only this CC'),
+    fromBar: opt(Bar, 'First bar'),
+    toBar: opt(Bar, 'Last bar'),
+  }),
+  run: (song, input) => clearAutomation(song, input),
+});
+
+const getAutomationTool = songTool({
+  name: 'get_automation',
+  description: "The automation on a track (or every track): each clip's lanes with their points in song bars and beats.",
+  input: Schema.Struct({ track: opt(Bar, 'Only this track') }),
+  read: true,
+  run: (song, { track }) => Effect.succeed(describeAutomation(song, track)),
+});
+
+const moveClipTool = songTool({
+  name: 'move_clip',
+  description: 'Move the clip playing at a bar on a track to another bar or track, or change how many bars it plays, keeping its automation. Use this to move things in the arrangement.',
+  input: Schema.Struct({
+    track: TrackNumber,
+    bar: describe(Bar, 'A bar the clip plays in'),
+    toBar: opt(Bar, 'New first bar'),
+    toTrack: opt(Bar, 'New track'),
+    bars: opt(Bar, 'New length in bars'),
+  }),
+  run: (song, input) => moveClip(song, input),
+});
+
 const deletePatternTool = songTool({
   name: 'delete_pattern',
   description: 'Delete a pattern and every clip of it in the arrangement. Only when the user asks for it.',
@@ -354,7 +409,15 @@ How to work:
 - For chords, use the chords input and let voice leading keep them smooth. Write melodies and bass lines as notes.
 - Drums go on a drum track (set_track with drums: true). Write drum patterns with the drums grid, one row per drum, in 16ths.
 - Unless asked, new patterns are not placed in the arrangement.
+- When the user says a track plays on a device or synth ("track 1 is the 303 on the Arkeology synth"), set both the track's port (part of the output's name, from list_midi_ports) and its channel. The channel alone still plays to the default output.
 - Each track plays to a MIDI output: its own (set_track port) or the song's default (set_song port). When the user names a device ("send the bass to the MicroFreak"), call list_midi_ports and use part of that output's name. A hardware synth plays its own sound, so its program may not matter; keep the channel the device listens on.
+- Automation ("raise the resonance on track 2 over 4 bars from bar 2", "open the filter in the last 8 bars") is set_automation: a MIDI CC ramping on the track's channel. With a synth that has its own MCP tools:
+  1. Make sure the track plays to that synth (its port and channel, see above). Find the synth slot listening on the track's channel, and read the parameter with its params tool: range, scale, current value and mapped CC.
+  2. If it has no CC, map one with the synth's map_cc tool: the usual CC for it when that is free on the channel (74 cutoff, 71 resonance), otherwise one from 20-31 or 102-119 not already used (check the mappings first). Say which CC you used.
+  3. Convert values to CC 0-127 over the parameter's full range: linear (v - min) / (max - min) * 127, log ln(v / min) / ln(max / min) * 127. Start ramps from the parameter's current value unless told otherwise. "Raise by 50%" means by half the parameter's range unless the user says otherwise.
+  4. set_automation on the track with that CC, labelled with the parameter's name.
+  For a device without such tools, use its documented CCs (e.g. CC 74 is often cutoff, CC 71 resonance).
+- Move clips with move_clip, which keeps their automation; place_pattern makes a new clip without any.
 - Play only when the user asks to hear something. Edits made while the song plays are heard on the next pass.
 - Reply in one or two short sentences: what you made or changed, and anything you had to guess.`;
 
@@ -410,7 +473,23 @@ function playbackTools(transport: Transport) {
 
 // ---------------------------------------------------------------- the extension
 
-const EDIT_TOOLS = [getSong, getPattern, findSound, setSong, setTrackTool, createPatternTool, writeNotesTool, editPatternTool, placePatternTool, removeClipsTool, deletePatternTool];
+const EDIT_TOOLS = [
+  getSong,
+  getPattern,
+  findSound,
+  setSong,
+  setTrackTool,
+  createPatternTool,
+  writeNotesTool,
+  editPatternTool,
+  placePatternTool,
+  moveClipTool,
+  removeClipsTool,
+  deletePatternTool,
+  setAutomationTool,
+  clearAutomationTool,
+  getAutomationTool,
+];
 
 /** The composing extension; with a transport, the agent can also play the song. */
 export function makeComposer(transport?: Transport) {

@@ -35,6 +35,28 @@ turn), <kbd>esc</kbd> stops the agent, `/model sonnet` picks a model,
 <kbd>ctrl+c</kbd> quits. Your work is saved as you go; `--continue` brings it
 back.
 
+## Automation
+
+Ask for parameter changes over time: "in measure 2, raise the resonance on
+track 2 by 50% over the next 4 bars", "open the filter over the last 8 bars".
+They are MIDI CC ramps on the track's channel.
+
+Automation belongs to the **clips** it plays over, the placements of a pattern
+in the arrangement, not to the pattern (another place the pattern plays doesn't
+get it) and not to the timeline (moving a clip with `move_clip` takes its
+automation along). A ramp over several clips is split between them. In the song
+panel, `p2~` marks a clip with automation.
+
+With a synth that has its own MCP tools (like the Arkeology Synth), the agent
+reads the parameter's range and current value, maps it to a CC if it has none
+(the usual one when free, such as 71 for resonance, otherwise one from 20-31
+or 102-119), and ramps from where the sound is now. That mapping is saved in
+the synth, so `/undo` in ark-tui doesn't remove it.
+
+Playback is repeatable: when it starts (or loops), every automated CC is first
+set to its value at that point, so playing from bar 1 again starts from the
+same sound.
+
 ## Patterns
 
 `/patterns` lists every pattern with its length and where it plays. Pick one
@@ -152,6 +174,7 @@ TypeScript run directly by Node (type stripping), written with
 | `src/config.ts` | `AppConfig`: `ARK_DATA_DIR`, `ARK_MODEL`, `.env` loading |
 | `src/render.ts` | song → timed MIDI messages for a range of bars, each for its track's output |
 | `src/patternview.ts` | a pattern for people: where it's used, its notes as a grid or piano roll |
+| `src/automation.ts` | automation: CC ramps on clips, split across clips, moving with them |
 | `src/ports.ts` | which MIDI outputs exist and which tracks play to each |
 | `src/mcp.ts` | `McpServers` service: other apps' MCP tools for the agent |
 | `src/versions.ts` | versions: undo, redo and forks as conversations, and their tree |
@@ -182,6 +205,6 @@ changed nothing.
 
 ## Not done yet
 
-- No filters/CC automation, drums, or note effects.
+- No note effects (humanize, swing, echo).
 - No MIDI input (recording, MIDI learn) and no MIDI clock out to sync devices.
 - No session picker in the UI.
