@@ -362,6 +362,10 @@ interface Handlers {
   port(arg: string): void;
   ports(): void;
   mcp(): void;
+  undo(): void;
+  redo(): void;
+  fork(name: string): void;
+  versions(): void;
   error(text: string): void;
   exit(): void;
 }
@@ -423,6 +427,10 @@ class ComposerTui {
       if (command === '/port') return handlers.port(arg);
       if (command === '/ports') return handlers.ports();
       if (command === '/mcp') return handlers.mcp();
+      if (command === '/undo') return handlers.undo();
+      if (command === '/redo') return handlers.redo();
+      if (command === '/fork') return handlers.fork(arg);
+      if (command === '/versions') return handlers.versions();
       handlers.submit(trimmed);
     };
     this.#song.terminalRows = () => this.ui.terminal.rows;
@@ -507,6 +515,10 @@ class ComposerTui {
         argumentHint: '[name]',
         getArgumentCompletions: (prefix) => complete(this.#latest?.models.map((m) => ({ value: m.modelId, description: m.name })) ?? [], prefix),
       },
+      { name: 'undo', description: 'Go back to before your last message; the undone turn is kept as a version' },
+      { name: 'redo', description: 'Bring back what /undo took away' },
+      { name: 'fork', description: 'Try something in a copy of this version', argumentHint: '[name]' },
+      { name: 'versions', description: 'See every version and switch between them' },
       { name: 'mcp', description: "Reconnect the apps in mcp.json (e.g. a synth) whose tools the agent uses" },
       { name: 'quit', description: 'Quit; your session is saved' },
     ];
@@ -564,7 +576,7 @@ class ComposerTui {
     const model = agentOf(view.conversation).model;
     const usage = (view.conversation.docs['pi.usage'] ?? { models: {}, tools: {} }) as UsageState;
     const cost = totalCost(usage);
-    this.#footer.text = gray(`${view.session.name} · ${model ? model.modelId : 'no model'} · ${cost} · enter send · esc stop agent · /play [5-8] · /loop · /stop · /ports · /model · ctrl+c quit`);
+    this.#footer.text = gray(`${view.session.name} ${view.version.label} · ${model ? model.modelId : 'no model'} · ${cost} · enter send · esc stop agent · /play [5-8] · /loop · /stop · /ports · /model · ctrl+c quit`);
     this.ui.requestRender();
   }
 
@@ -645,6 +657,21 @@ export const runTui = Effect.gen(function* () {
     return studio.setPort(m[2] === 'default' ? '' : m[2], track);
   };
 
+  // Every version as a tree; picking one switches to it.
+  const pickVersion = Effect.gen(function* () {
+    const versions = yield* studio.versions;
+    yield* Effect.sync(() =>
+      tui.choose(
+        versions.map((v) => ({
+          value: String(v.id),
+          label: `${'  '.repeat(v.depth)}${v.current ? '● ' : '  '}${v.label}`,
+          description: v.description,
+        })),
+        (id) => run(studio.switchVersion(Number(id))),
+      ),
+    );
+  });
+
   tui = yield* Effect.acquireRelease(
     Effect.sync(() => {
       const t = new ComposerTui({
@@ -656,6 +683,10 @@ export const runTui = Effect.gen(function* () {
         port: (arg) => run(port(arg)),
         ports: () => run(pickPort()),
         mcp: () => run(studio.mcp),
+        undo: () => run(studio.undo),
+        redo: () => run(studio.redo),
+        fork: (name) => run(studio.fork(name)),
+        versions: () => run(pickVersion),
         error: (text) => run(studio.notify('warning', text)),
         exit: () => run(Deferred.succeed(quit, undefined)),
       });

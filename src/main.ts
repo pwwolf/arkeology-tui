@@ -11,6 +11,7 @@ import { Command, Flag } from 'effect/cli';
 import { AppConfig } from './config.ts';
 import { Sessions, type Which } from './sessions.ts';
 import { McpServers } from './mcp.ts';
+import { Models } from './models.ts';
 import { Player } from './player.ts';
 import { Studio } from './studio.ts';
 import { runTui } from './tui.ts';
@@ -27,7 +28,7 @@ const ark = Command.make(
       : flags.continue
         ? { kind: 'latest' }
         : { kind: 'new' };
-    const studio = Studio.layer(which).pipe(Layer.provide([Sessions.layer, Player.layer, McpServers.layer]), Layer.provideMerge(AppConfig.layer));
+    const studio = Studio.layer(which).pipe(Layer.provide([Sessions.layer, Player.layer, McpServers.layer, Models.layer]), Layer.provideMerge(AppConfig.layer));
     return runTui.pipe(Effect.scoped, Effect.provide(studio.pipe(Layer.provide(NodeServices.layer))));
   },
 ).pipe(Command.withDescription('Compose music by talking to an agent'));

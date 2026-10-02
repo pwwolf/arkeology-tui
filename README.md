@@ -72,6 +72,23 @@ The clock runs on its own thread (ported from ark-web), timed against an
 absolute clock, so the agent streaming or the UI redrawing can't make a note
 late.
 
+## Undo and versions
+
+| Command | |
+| --- | --- |
+| `/undo` | go back to before your last message: the song and the conversation |
+| `/redo` | bring back what `/undo` took away |
+| `/fork darker` | a copy of where you are, to try something; the original stays as it was |
+| `/versions` | every version as a tree; pick one to switch to it |
+
+Nothing is thrown away. `/undo` doesn't delete the turn; it makes a new
+version from before it (a fork of the conversation, with the song as it was
+then), and the old version stays in `/versions`. The agent in a version only
+sees that version's conversation. `--continue` reopens the version you were on.
+
+Undo covers ark-tui's song. Changes made in other apps through their MCP tools
+(a synth's sounds) stay as they are.
+
 ## Other apps' MCP servers
 
 The agent can use the tools of other apps that run an MCP server, such as a
@@ -125,6 +142,8 @@ TypeScript run directly by Node (type stripping), written with
 | `src/render.ts` | song → timed MIDI messages for a range of bars, each for its track's output |
 | `src/ports.ts` | which MIDI outputs exist and which tracks play to each |
 | `src/mcp.ts` | `McpServers` service: other apps' MCP tools for the agent |
+| `src/versions.ts` | versions: undo, redo and forks as conversations, and their tree |
+| `src/models.ts` | the models the agent can use, as a service |
 | `src/reasoning.ts` | drops earlier turns' encrypted reasoning before each request |
 | `src/player.ts`, `src/player-worker.ts` | `Player` service and the MIDI clock thread |
 | `src/tui.ts` | the terminal UI (pi-tui) |
@@ -153,4 +172,4 @@ changed nothing.
 
 - No filters/CC automation, drums, or note effects.
 - No MIDI input (recording, MIDI learn) and no MIDI clock out to sync devices.
-- No session picker, forking or rewinding in the UI.
+- No session picker in the UI.

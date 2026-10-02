@@ -6,15 +6,28 @@
 
 import type { AttachedReplicatedState } from '@earendil-works/chord';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
-import { createModels } from '@earendil-works/pi-ai/models';
-import { openrouterProvider } from '@earendil-works/pi-ai/providers/openrouter';
-import { type AgentState, type Conversation, type ConversationView, createRegistry, Harness, type Submission } from '@earendil-works/pi-durable';
+import {
+  type AgentState,
+  type Conversation,
+  type ConversationId,
+  type ConversationRecord,
+  type ConversationView,
+  createRegistry,
+  type Cursor,
+  type EntryId,
+  type EntryRecord,
+  Harness,
+  type LiveState,
+  type Submission,
+} from '@earendil-works/pi-durable';
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
 import { Context, Effect, Layer, Stream, SubscriptionRef } from 'effect';
 import { AppConfig, type ModelRef } from './config.ts';
 import { type SessionError, Sessions, type Which } from './sessions.ts';
 import { beatsPerBar, emptySong, findTrack, setTrack, type SongDraft } from './song.ts';
-import { applySongEdit, makeComposer, SongDoc, songContext } from './tools.ts';
+import { Models } from './models.ts';
+import { applySongEdit, makeComposer, SONG_OPEN, SongDoc, songContext } from './tools.ts';
+import { initialVersions, undoPoint, type VersionItem, versionLabel, VersionsDoc, type VersionsState, versionTree } from './versions.ts';
 import { McpServers, type ServerStatus } from './mcp.ts';
 import { Player } from './player.ts';
 import { describePorts, missingOutputs } from './ports.ts';
@@ -46,6 +59,8 @@ export interface StudioView {
   readonly models: readonly ModelChoice[];
   readonly notices: readonly Notice[];
   readonly transport: Transport;
+  /** The version shown and talked to, e.g. "v2 darker chorus". */
+  readonly version: { readonly id: number; readonly label: string };
 }
 
 export interface PlayRange {
@@ -90,10 +105,19 @@ export interface StudioApi {
   readonly ports: Effect.Effect<string>;
   /** Reconnect every MCP server in mcp.json; the answer says which are connected. */
   readonly mcp: Effect.Effect<string>;
+  /** Go back to before the last message, in a new version; the undone turn stays in the old one. */
+  readonly undo: Effect.Effect<string>;
+  /** Back to the version the last undo left. */
+  readonly redo: Effect.Effect<string>;
+  /** A copy of the current version to try something in, optionally named. */
+  readonly fork: (name?: string) => Effect.Effect<string>;
+  /** Every version, as a tree. */
+  readonly versions: Effect.Effect<readonly VersionItem[]>;
+  readonly switchVersion: (id: number) => Effect.Effect<string>;
 }
 
 export class Studio extends Context.Service<Studio, StudioApi>()('ark/Studio') {
-  static readonly layer = (which: Which): Layer.Layer<Studio, SessionError, AppConfig | Sessions | Player | McpServers> =>
+  static readonly layer = (which: Which): Layer.Layer<Studio, SessionError, AppConfig | Sessions | Player | McpServers | Models> =>
     Layer.effect(Studio, make(which));
 }
 
@@ -102,8 +126,7 @@ const make = (which: Which) =>
     const config = yield* AppConfig;
     const session = yield* (yield* Sessions).open(which);
 
-    const models = createModels();
-    models.setProvider(openrouterProvider());
+    const models = yield* Models;
     const player = yield* Player;
     // The agent's play and stop tools call the studio's, which exist once the studio is built.
     let studio: StudioApi | undefined;
@@ -131,17 +154,52 @@ const make = (which: Which) =>
     const root: Conversation = yield* Effect.promise(() =>
       harness.root(context, { agent: session.created ? { model: config.model } : {} }),
     );
-    const conversation: AttachedReplicatedState<ConversationView> = yield* Effect.acquireRelease(
-      Effect.promise(() => root.viewState(context)),
-      (state) => Effect.sync(() => state.dispose()),
-    );
-    const readSong = Effect.promise(async () => (await harness.snapshot(SongDoc, root.id, context)) ?? emptySong());
+    const readVersions = Effect.promise(async () => (await harness.snapshot(VersionsDoc, context)) ?? initialVersions(root.id));
+    const writeVersions = (change: (state: VersionsState) => void) =>
+      Effect.promise(() => harness.commit(async (tx) => change(await tx.doc(VersionsDoc)), context));
+    // The version you were on, as you left it.
+    let current: Conversation =
+      (yield* Effect.promise(async () => {
+        const { current: id } = (await harness.snapshot(VersionsDoc, context)) ?? { current: root.id };
+        return id === root.id ? root : await harness.conversation(id as ConversationId, context);
+      })) ?? root;
+    let conversation: AttachedReplicatedState<ConversationView> = yield* Effect.promise(() => current.viewState(context));
+    const readSong = Effect.promise(async () => (await harness.snapshot(SongDoc, current.id, context)) ?? emptySong());
+
+    /** Every version's conversation: owned ones (subagents) are not versions. */
+    const allConversations = Effect.promise(async () => {
+      const records: ConversationRecord[] = [];
+      let cursor: Cursor | undefined;
+      do {
+        const page = await harness.commit((tx) => tx.scanConversations({}, 256, cursor), context);
+        records.push(...page.items.filter((r) => r.owner === undefined));
+        cursor = page.next;
+      } while (cursor !== undefined);
+      return records;
+    });
+    /** A conversation's visible entries, oldest first. */
+    const entriesOf = (c: Conversation) =>
+      Effect.promise(async () => {
+        const all: EntryRecord[] = [];
+        let cursor: Cursor | undefined;
+        do {
+          const page = await c.entries({}, 256, cursor, context);
+          all.push(...page.items);
+          cursor = page.next;
+        } while (cursor !== undefined);
+        return all.reverse();
+      });
+    const labelOf = (id: number) =>
+      Effect.gen(function* () {
+        const ids = (yield* allConversations).map((r) => r.id as number);
+        return versionLabel(id, ids, (yield* readVersions).names);
+      });
 
     const view = yield* SubscriptionRef.make<StudioView>({
       session: { name: session.name, file: session.file },
       conversation: conversation.value,
       song: yield* readSong,
-      models: models.getModels('openrouter').map((m) => ({
+      models: models.getModels().map((m) => ({
         provider: m.provider,
         modelId: m.id,
         name: m.name,
@@ -149,6 +207,7 @@ const make = (which: Which) =>
       })),
       notices: [],
       transport: { playing: false, beat: 0, range: null, defaultPort: config.midiPort, ports: [], connected: {} },
+      version: { id: current.id, label: yield* labelOf(current.id) },
     });
     const update = (patch: Partial<StudioView>) => SubscriptionRef.update(view, (v) => ({ ...v, ...patch }));
     const defaultPort = (song: SongDraft) => song.port ?? config.midiPort;
@@ -173,31 +232,59 @@ const make = (which: Which) =>
     // Harness and Chord callbacks run outside any fiber; they hand their updates to this one.
     const runFork = Effect.runForkWith(yield* Effect.context<never>());
     report = (e) => runFork(notice('warning', e instanceof Error ? e.message : String(e)));
-    const unsubscribeView = conversation.subscribe((value) => runFork(update({ conversation: value })));
-    // A song edit is its own commit; re-read the song after every commit and publish it when it changed.
-    const unsubscribeCommits = harness.subscribeCommits(() =>
-      runFork(
-        Effect.gen(function* () {
-          const song = yield* readSong;
-          const current = yield* SubscriptionRef.get(view);
-          if (JSON.stringify(song) === JSON.stringify(current.song)) return;
-          yield* update({ song });
-          yield* syncOutputs(song);
-          // Edits are heard while playing: render the same bars again; the player continues where it is.
-          const { playing, range } = current.transport;
-          if (playing && range) {
-            yield* player.load(renderSong(song, range, defaultPort(song)), range.loop);
-            if (song.bpm !== current.song.bpm) yield* player.setBpm(song.bpm);
-          }
-        }),
-      ),
-    );
+    let unsubscribeView = conversation.subscribe((value) => runFork(update({ conversation: value })));
+
+    /** A new song, from an edit or another version: show it, and play it if playing. */
+    const songChanged = (song: SongDraft) =>
+      Effect.gen(function* () {
+        const before = yield* SubscriptionRef.get(view);
+        if (JSON.stringify(song) === JSON.stringify(before.song)) return;
+        yield* update({ song });
+        yield* syncOutputs(song);
+        // Heard while playing: render the same bars again; the player continues where it is.
+        const { playing, range } = before.transport;
+        if (playing && range) {
+          yield* player.load(renderSong(song, range, defaultPort(song)), range.loop);
+          if (song.bpm !== before.song.bpm) yield* player.setBpm(song.bpm);
+        }
+      });
+    // A song edit is its own commit; re-read the song after every commit.
+    const unsubscribeCommits = harness.subscribeCommits(() => runFork(Effect.flatMap(readSong, songChanged)));
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
         unsubscribeView();
         unsubscribeCommits();
+        conversation.dispose();
       }),
     );
+
+    /** Show and talk to another version. */
+    const switchTo = (next: Conversation) =>
+      Effect.gen(function* () {
+        const state = yield* Effect.promise(() => next.viewState(context));
+        unsubscribeView();
+        conversation.dispose();
+        current = next;
+        conversation = state;
+        unsubscribeView = state.subscribe((value) => runFork(update({ conversation: value })));
+        yield* writeVersions((v) => {
+          v.current = next.id;
+        });
+        yield* update({ conversation: state.value, version: { id: next.id, label: yield* labelOf(next.id) } });
+        yield* songChanged(yield* readSong);
+      });
+    const busy = Effect.map(SubscriptionRef.get(view), (v) => (v.conversation.docs['pi.live'] as LiveState | undefined)?.run !== undefined);
+    const userText = (e: EntryRecord | undefined) => {
+      const m = e?.model?.[0];
+      if (m?.role !== 'user') return '';
+      return typeof m.content === 'string' ? m.content : m.content.flatMap((b) => (b.type === 'text' && !b.text.startsWith(SONG_OPEN) ? [b.text] : [])).join(' ');
+    };
+    /** The user messages written in a version itself, after its fork point. */
+    const ownMessages = (entries: readonly EntryRecord[], record: ConversationRecord | undefined) =>
+      entries.filter((e) => e.kind === 'pi.user' && (record?.parent === undefined || e.id > record.parent.at)).map(userText);
+    const recordOf = (id: number) => Effect.map(allConversations, (all) => all.find((r) => r.id === id));
+    const conversationById = (id: number) =>
+      Effect.promise(async () => (id === root.id ? root : await harness.conversation(id as ConversationId, context)));
 
     // The playhead and the MIDI ports, as the player reports them.
     yield* SubscriptionRef.changes(player.state).pipe(
@@ -283,7 +370,7 @@ const make = (which: Which) =>
         // An app started since the last message brings its tools to this one.
         Effect.flatMap(Effect.andThen(mcp.ensure, SubscriptionRef.get(view)), ({ song }) =>
           Effect.tryPromise(() =>
-            root.submit({ type: 'input', content: [{ type: 'text', text }, { type: 'text', text: songContext(song) }], whenBusy }, context),
+            current.submit({ type: 'input', content: [{ type: 'text', text }, { type: 'text', text: songContext(song) }], whenBusy }, context),
           ),
         ).pipe(
           // Waiting for the answer must not hold up the next keystroke.
@@ -291,9 +378,9 @@ const make = (which: Which) =>
           Effect.asVoid,
           Effect.catch(fail),
         ),
-      abort: Effect.tryPromise(() => root.abort(context)).pipe(Effect.catch(fail)),
+      abort: Effect.tryPromise(() => current.abort(context)).pipe(Effect.catch(fail)),
       setModel: (ref) =>
-        Effect.tryPromise(() => root.configure({ model: ref }, context)).pipe(
+        Effect.tryPromise(() => current.configure({ model: ref }, context)).pipe(
           Effect.flatMap(() => notice('info', `Model: ${ref.provider}/${ref.modelId}`)),
           Effect.catch(fail),
         ),
@@ -304,9 +391,9 @@ const make = (which: Which) =>
         Effect.gen(function* () {
           // A user's choice is a song edit like the agent's: saved with the song, undone with it.
           yield* Effect.tryPromise(() =>
-            root.commit(
+            current.commit(
               (tx) =>
-                applySongEdit(tx, root.id, (song) =>
+                applySongEdit(tx, current.id, (song) =>
                   track === undefined
                     ? Effect.sync(() => {
                         if (want) song.port = want;
@@ -338,6 +425,79 @@ const make = (which: Which) =>
         Effect.map((servers) => (servers.length ? describeServers(servers) : 'No MCP servers: add them to mcp.json in the data directory.')),
         Effect.tap((text) => notice('info', text)),
       ),
+      undo: Effect.gen(function* () {
+        if (yield* busy) return 'The agent is still working: wait for it, or press esc, then undo.';
+        const entries = yield* entriesOf(current);
+        const at = undoPoint(entries);
+        if (at === undefined) return 'Nothing to undo.';
+        const undone = userText(entries.findLast((e) => e.kind === 'pi.user'));
+        // Undoing again from a version undo made, with nothing written in it, forks from its parent,
+        // so repeated undos don't leave a chain of empty versions.
+        const record = yield* recordOf(current.id);
+        const base =
+          record?.parent && ownMessages(entries, record).length === 0 ? ((yield* conversationById(record.parent.conversationId)) ?? current) : current;
+        // Undoing the first message starts afresh: a new conversation with the same model, and an empty song.
+        const { model, thinkingLevel } = agentOf((yield* SubscriptionRef.get(view)).conversation);
+        const fork = yield* Effect.promise(() =>
+          at === 'start'
+            ? harness.createConversation({ ownership: { kind: 'ownerless' }, agent: { ...(model ? { model } : {}), ...(thinkingLevel ? { thinkingLevel } : {}) } }, context)
+            : base.fork(at as EntryId, { ownership: { kind: 'ownerless' } }, context),
+        );
+        const from = current.id;
+        yield* writeVersions((v) => {
+          v.undoneFrom[String(fork.id)] = from;
+        });
+        yield* switchTo(fork);
+        return `Undid "${undone}". /redo brings it back.`;
+      }).pipe(Effect.tap((text) => notice('info', text))),
+      redo: Effect.gen(function* () {
+        if (yield* busy) return 'The agent is still working: wait for it, or press esc, then redo.';
+        const from = (yield* readVersions).undoneFrom[String(current.id)];
+        if (from === undefined) return 'Nothing to redo.';
+        if (ownMessages(yield* entriesOf(current), yield* recordOf(current.id)).length > 0) {
+          return `You've carried on since the undo, so redo would leave that behind; /versions switches to ${yield* labelOf(from)}.`;
+        }
+        const target = yield* conversationById(from);
+        if (!target) return 'Nothing to redo.';
+        yield* switchTo(target);
+        return `Redid. Now on ${yield* labelOf(target.id)}.`;
+      }).pipe(Effect.tap((text) => notice('info', text))),
+      fork: (name) =>
+        Effect.gen(function* () {
+          if (yield* busy) return 'The agent is still working: wait for it, or press esc, then fork.';
+          const entries = yield* entriesOf(current);
+          const head = entries.at(-1);
+          if (!head) return 'Nothing to fork yet.';
+          const was = yield* labelOf(current.id);
+          const fork = yield* Effect.promise(() => current.fork(head.id, { ownership: { kind: 'ownerless' } }, context));
+          if (name?.trim()) {
+            yield* writeVersions((v) => {
+              v.names[String(fork.id)] = name.trim();
+            });
+          }
+          yield* switchTo(fork);
+          return `Now on ${yield* labelOf(fork.id)}, a copy of ${was}. Changes here leave ${was} as it is; /versions switches back.`;
+        }).pipe(Effect.tap((text) => notice('info', text))),
+      versions: Effect.gen(function* () {
+        const records = yield* allConversations;
+        const infos = yield* Effect.forEach(records, (r) =>
+          Effect.gen(function* () {
+            const c = yield* conversationById(r.id);
+            const entries = c ? yield* entriesOf(c) : [];
+            return { id: r.id as number, parent: r.parent, ownMessages: ownMessages(entries, r) };
+          }),
+        );
+        return versionTree(infos, { ...(yield* readVersions), current: current.id });
+      }),
+      switchVersion: (id) =>
+        Effect.gen(function* () {
+          if (id === current.id) return `Already on ${yield* labelOf(id)}.`;
+          if (yield* busy) return 'The agent is still working: wait for it, or press esc, then switch.';
+          const target = yield* conversationById(id);
+          if (!target) return `There is no version ${id}.`;
+          yield* switchTo(target);
+          return `Now on ${yield* labelOf(id)}.`;
+        }).pipe(Effect.tap((text) => notice('info', text))),
     };
     studio = api;
     return api;
