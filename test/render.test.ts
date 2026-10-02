@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { outputsOf, renderSong } from '../src/render.ts';
+import { outputsOf, renderPattern, renderSong } from '../src/render.ts';
 import { emptySong, type SongDraft } from '../src/song.ts';
 
 function song(): SongDraft {
@@ -52,4 +52,16 @@ test("a track with its own port plays there; the others play to the default", ()
   assert.deepEqual(r.events.slice(0, 2).map((e) => [e.out, e.data[0]]), [['fluidsynth', 0xc1], ['microfreak', 0xc2]]);
   assert.ok(r.events.filter((e) => e.data[0] === 0x92).every((e) => e.out === 'microfreak'));
   assert.deepEqual(outputsOf(s, 'fluidsynth'), ['fluidsynth', 'microfreak']);
+});
+
+test('one pattern on its own, on the sound of the track that plays it', () => {
+  const r = renderPattern(song(), 'p1', 'synth');
+  assert.equal(r.length, 4);
+  assert.deepEqual(r.events.map((e) => [e.beat, e.data[0], e.data[1], e.duration]), [
+    [0, 0xc1, 89, undefined],
+    [0, 0x91, 60, 1],
+    // Held past the end of the pattern: cut where it loops.
+    [3, 0x91, 64, 1],
+  ]);
+  assert.deepEqual(renderPattern(song(), 'nope', 'synth'), { events: [], length: 0 });
 });

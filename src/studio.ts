@@ -31,7 +31,7 @@ import { initialVersions, undoPoint, type VersionItem, versionLabel, VersionsDoc
 import { McpServers, type ServerStatus } from './mcp.ts';
 import { Player } from './player.ts';
 import { describePorts, missingOutputs } from './ports.ts';
-import { outputsOf, renderSong } from './render.ts';
+import { outputsOf, renderPattern, renderSong } from './render.ts';
 
 const context = BACKGROUND_CONTEXT;
 
@@ -75,6 +75,8 @@ export interface Transport {
   /** Playhead in beats from the start of the song. */
   readonly beat: number;
   readonly range: PlayRange | null;
+  /** The pattern looping on its own, instead of the song. */
+  readonly pattern: string | null;
   /** Part of the name of the output tracks play to unless they name their own. */
   readonly defaultPort: string;
   /** Every MIDI output there is. */
@@ -96,6 +98,8 @@ export interface StudioApi {
   readonly setModel: (model: ModelRef) => Effect.Effect<void>;
   /** Play bars to the MIDI output; the answer says what is playing, or why nothing is. */
   readonly play: (range: PlayRange) => Effect.Effect<string>;
+  /** Loop one pattern on its own, on its track's sound: by id ("p3") or name. */
+  readonly playPattern: (ref: string) => Effect.Effect<string>;
   readonly stop: Effect.Effect<string>;
   /** Show a notice under the conversation. */
   readonly notify: (level: Notice['level'], text: string) => Effect.Effect<void>;
@@ -135,6 +139,7 @@ const make = (which: Which) =>
     registry.install(
       makeComposer({
         play: (range) => runPromise(studio!.play({ ...range, loop: range.loop })),
+        playPattern: (ref) => runPromise(studio!.playPattern(ref)),
         stop: () => runPromise(studio!.stop),
         ports: () => runPromise(studio!.ports),
       }),
@@ -206,7 +211,7 @@ const make = (which: Which) =>
         variablePrice: m.cost.input < 0 || m.cost.output < 0,
       })),
       notices: [],
-      transport: { playing: false, beat: 0, range: null, defaultPort: config.midiPort, ports: [], connected: {} },
+      transport: { playing: false, beat: 0, range: null, pattern: null, defaultPort: config.midiPort, ports: [], connected: {} },
       version: { id: current.id, label: yield* labelOf(current.id) },
     });
     const update = (patch: Partial<StudioView>) => SubscriptionRef.update(view, (v) => ({ ...v, ...patch }));
@@ -241,10 +246,11 @@ const make = (which: Which) =>
         if (JSON.stringify(song) === JSON.stringify(before.song)) return;
         yield* update({ song });
         yield* syncOutputs(song);
-        // Heard while playing: render the same bars again; the player continues where it is.
-        const { playing, range } = before.transport;
-        if (playing && range) {
-          yield* player.load(renderSong(song, range, defaultPort(song)), range.loop);
+        // Heard while playing: render the same bars (or pattern) again; the player continues where it is.
+        const { playing, range, pattern } = before.transport;
+        if (playing && (range || pattern)) {
+          const rendered = pattern ? renderPattern(song, pattern, defaultPort(song)) : renderSong(song, range!, defaultPort(song));
+          yield* player.load(rendered, pattern !== null || range!.loop);
           if (song.bpm !== before.song.bpm) yield* player.setBpm(song.bpm);
         }
       });
@@ -290,7 +296,7 @@ const make = (which: Which) =>
     yield* SubscriptionRef.changes(player.state).pipe(
       Stream.runForEach((p) =>
         SubscriptionRef.update(view, (v) => {
-          const offset = v.transport.range ? (v.transport.range.fromBar - 1) * beatsPerBar(v.song) : 0;
+          const offset = v.transport.range && !v.transport.pattern ? (v.transport.range.fromBar - 1) * beatsPerBar(v.song) : 0;
           return {
             ...v,
             transport: { ...v.transport, playing: p.playing, beat: offset + p.beat, ports: p.ports, connected: p.connected },
@@ -345,7 +351,7 @@ const make = (which: Which) =>
             ? `Nothing to play in bar ${range.fromBar}${range.toBar ? `-${range.toBar}` : ' onwards'}.`
             : 'Nothing to play yet: no pattern is placed in the arrangement.';
         }
-        yield* update({ transport: { ...transport, range } });
+        yield* update({ transport: { ...transport, range, pattern: null } });
         yield* player.load(rendered, range.loop);
         yield* player.play(song.bpm);
         const bpb = beatsPerBar(song);
@@ -355,6 +361,20 @@ const make = (which: Which) =>
         return missing.length
           ? `Playing ${what}, but these outputs are not connected: ${missing.join(', ')}. /ports lists the outputs there are.`
           : `Playing ${what}.`;
+      });
+
+    const playPattern = (ref: string) =>
+      Effect.gen(function* () {
+        const { song, transport } = yield* SubscriptionRef.get(view);
+        const lower = ref.trim().toLowerCase();
+        const pattern = song.patterns.find((p) => p.id === ref.trim()) ?? song.patterns.find((p) => p.name.toLowerCase() === lower);
+        if (!pattern) return `No pattern "${ref}"; patterns: ${song.patterns.map((p) => `${p.id} (${p.name})`).join(', ') || 'none yet'}.`;
+        const rendered = renderPattern(song, pattern.id, defaultPort(song));
+        if (!pattern.notes.length) return `${pattern.id} "${pattern.name}" has no notes to play.`;
+        yield* update({ transport: { ...transport, range: null, pattern: pattern.id } });
+        yield* player.load(rendered, true);
+        yield* player.play(song.bpm);
+        return `Looping ${pattern.id} "${pattern.name}" on its own. /stop stops it.`;
       });
 
     const ports = Effect.gen(function* () {
@@ -385,6 +405,7 @@ const make = (which: Which) =>
           Effect.catch(fail),
         ),
       play: (range) => play(range).pipe(Effect.tap((text) => notice('info', text))),
+      playPattern: (ref) => playPattern(ref).pipe(Effect.tap((text) => notice('info', text))),
       stop: player.stop.pipe(Effect.as('Stopped.')),
       notify: notice,
       setPort: (want, track) =>

@@ -9,6 +9,10 @@ import {
   type Component,
   Container,
   Editor,
+  type Focusable,
+  fuzzyFilter,
+  getKeybindings,
+  Input,
   type EditorTheme,
   Markdown,
   type MarkdownTheme,
@@ -32,7 +36,8 @@ import {
 import { Deferred, Effect, Stream, SubscriptionRef } from 'effect';
 import { soundName } from './gm.ts';
 import { barWindow, clipLabel, columnOf, layout, ruler, runs } from './arrangement.ts';
-import { beatsPerBar, type SongDraft, songBars } from './song.ts';
+import { patternSummary, roll } from './patternview.ts';
+import { beatsPerBar, isDrumPattern, type SongDraft, songBars } from './song.ts';
 import { AppConfig } from './config.ts';
 import { PromptHistory } from './history.ts';
 import { portUsers } from './ports.ts';
@@ -233,7 +238,14 @@ class SongPanel implements Component {
     }
     if (song.patterns.length) {
       const list = song.patterns.map((p) => `${p.id} ${p.name} ${gray(`(${p.lengthBeats / beatsPerBar(song)} bar${p.track ? `, ${soundOf(song, p.track)}` : ''})`)}`);
-      lines.push(gray('patterns: ') + list.join(gray(' · ')));
+      const line = gray('patterns: ') + list.join(gray(' · '));
+      // Too many to fit on the line: say how many, and where to see them.
+      if (visibleWidth(line) <= width) lines.push(line);
+      else {
+        const hint = ' · /patterns to see them';
+        const ids = `${song.patterns.length} patterns: ${song.patterns.map((p) => p.id).join(' ')}`;
+        lines.push(gray(ids.length + hint.length <= width ? ids + hint : `${ids.slice(0, Math.max(0, width - hint.length - 2))} …${hint}`));
+      }
     }
     const out = [...lines.map((x) => truncateToWidth(x, width)), gray('─'.repeat(width))];
     this.#lines = out.length;
@@ -352,6 +364,122 @@ export function totalCost(usage: UsageState): string {
   return `$${known.toFixed(3)}${unknown ? '+?' : ''}`;
 }
 
+// ---------------------------------------------------------------- lists and patterns
+
+/** A list you can narrow by typing; enter picks, esc goes back. */
+class FilterList extends Container implements Focusable {
+  readonly #input = new Input();
+  readonly #listContainer = new Container();
+  readonly #items: SelectItem[];
+  readonly #onSelect: (value: string) => void;
+  readonly #onCancel: () => void;
+  #list: SelectList;
+  #focused = false;
+
+  constructor(title: string, items: SelectItem[], filter: string, onSelect: (value: string) => void, onCancel: () => void) {
+    super();
+    this.#items = items;
+    this.#onSelect = onSelect;
+    this.#onCancel = onCancel;
+    this.addChild(new Text(bold(title), 1, 0));
+    this.addChild(this.#input);
+    this.addChild(this.#listContainer);
+    this.#input.setValue(filter);
+    this.#list = this.#build(this.#filtered());
+  }
+
+  get focused(): boolean {
+    return this.#focused;
+  }
+  set focused(value: boolean) {
+    this.#focused = value;
+    this.#input.focused = value;
+  }
+
+  handleInput(data: string): void {
+    const keys = getKeybindings();
+    if ((['tui.select.up', 'tui.select.down', 'tui.select.confirm', 'tui.select.cancel'] as const).some((k) => keys.matches(data, k))) {
+      this.#list.handleInput(data);
+      return;
+    }
+    this.#input.handleInput(data);
+    this.#list = this.#build(this.#filtered());
+  }
+
+  #filtered(): SelectItem[] {
+    const query = this.#input.getValue();
+    return query ? fuzzyFilter(this.#items, query, (item) => `${item.label} ${item.description ?? ''}`) : this.#items;
+  }
+
+  #build(items: SelectItem[]): SelectList {
+    const list = new SelectList(items, 12, SELECT_THEME);
+    list.onSelect = (item) => this.#onSelect(item.value);
+    list.onCancel = this.#onCancel;
+    this.#listContainer.clear();
+    this.#listContainer.addChild(list);
+    return list;
+  }
+}
+
+interface PatternKeys {
+  play(id: string): void;
+  stop(): void;
+  /** Show the pattern `by` places before or after `id`. */
+  step(id: string, by: 1 | -1): void;
+  close(): void;
+}
+
+/** One pattern's notes, drawn from the latest song so edits show as they happen. */
+class PatternPanel implements Component, Focusable {
+  focused = false;
+  id: string;
+  readonly #view: () => StudioView | undefined;
+  readonly #keys: PatternKeys;
+  /** The terminal's height: a pitch range taller than 40% of it shows only the pitches used. */
+  terminalRows: () => number = () => 40;
+
+  constructor(id: string, view: () => StudioView | undefined, keys: PatternKeys) {
+    this.id = id;
+    this.#view = view;
+    this.#keys = keys;
+  }
+
+  handleInput(data: string): void {
+    const view = this.#view();
+    if (matchesKey(data, 'escape')) return this.#keys.close();
+    if (matchesKey(data, 'enter') || data === ' ') {
+      const looping = view?.transport.playing && view.transport.pattern === this.id;
+      return looping ? this.#keys.stop() : this.#keys.play(this.id);
+    }
+    if (matchesKey(data, 'up')) return this.#keys.step(this.id, -1);
+    if (matchesKey(data, 'down')) return this.#keys.step(this.id, 1);
+  }
+
+  render(width: number): string[] {
+    const view = this.#view();
+    const pattern = view?.song.patterns.find((p) => p.id === this.id);
+    if (!view || !pattern) return [gray(`${this.id} is gone. esc closes.`)];
+    const drums = isDrumPattern(view.song, pattern);
+    const looping = view.transport.playing && view.transport.pattern === pattern.id;
+    const r = roll(pattern, drums, width - 2, beatsPerBar(view.song), Math.max(6, Math.floor(this.terminalRows() * 0.4)));
+    const labelWidth = Math.max(4, ...r.labels.map((l) => l.length)) + 1;
+    const step = r.stepBeats === 0.25 ? '16ths' : r.stepBeats === 0.5 ? '8ths' : r.stepBeats === 1 ? 'beats' : `${r.stepBeats} beats`;
+    const lines = [
+      gray('─'.repeat(width)),
+      `${bold(`${pattern.id} ${pattern.name}`)} ${gray(`· ${patternSummary(view.song, pattern)} · one character = ${step}`)}`,
+    ];
+    if (!r.rows.length) lines.push(gray('  no notes yet'));
+    r.rows.forEach((row, i) => {
+      const cells = [...row].map((c) => (c === '·' || c === '|' ? gray(c) : c === '─' ? cyan(c) : green(c))).join('');
+      lines.push(` ${gray(r.labels[i].padEnd(labelWidth))}${cells}`);
+    });
+    lines.push(gray(`enter ${looping ? 'stops' : 'plays it on its own'} · ↑↓ other patterns · esc closes`));
+    return lines.map((l) => truncateToWidth(l, width));
+  }
+
+  invalidate(): void {}
+}
+
 // ---------------------------------------------------------------- the screen
 
 interface Handlers {
@@ -368,6 +496,8 @@ interface Handlers {
   redo(): void;
   fork(name: string): void;
   versions(): void;
+  patterns(filter: string): void;
+  playPattern(ref: string): void;
   error(text: string): void;
   exit(): void;
 }
@@ -413,6 +543,9 @@ class ComposerTui {
       const [command = '', ...rest] = trimmed.split(/\s+/);
       const arg = rest.join(' ');
       if (command === '/model') return handlers.model(arg);
+      // "/play p3" or "/play bass groove": loop that pattern on its own.
+      if (command === '/play' && arg && !/^\d/.test(arg)) return handlers.playPattern(arg);
+      if (command === '/patterns') return handlers.patterns(arg);
       if (command === '/play' || command === '/loop') {
         const range = parseRange(arg, command === '/loop');
         return typeof range === 'string' ? handlers.error(range) : handlers.play(range);
@@ -485,7 +618,8 @@ class ComposerTui {
       return hits.length ? hits.map((v) => ({ value: v.value, label: v.label ?? v.value, ...(v.description ? { description: v.description } : {}) })) : null;
     };
     return [
-      { name: 'play', description: 'Play the song, from a bar or a range of bars', argumentHint: '[5 | 5-8]' },
+      { name: 'play', description: 'Play the song, from a bar or a range of bars, or loop one pattern', argumentHint: '[5 | 5-8 | p3]' },
+      { name: 'patterns', description: 'See every pattern: where it plays, its notes; play one on its own', argumentHint: '[filter]' },
       { name: 'loop', description: 'Play bars over and over until /stop', argumentHint: '[5-8]' },
       { name: 'stop', description: 'Stop playing' },
       { name: 'view', description: 'Zoom the song into some bars; /view alone shows the whole song', argumentHint: '[17-32]' },
@@ -548,7 +682,7 @@ class ComposerTui {
     this.#song.song = view.song;
     const transport = view.transport;
     this.#song.outputs = trackOutputs(view);
-    this.#song.playingBar = transport.playing ? Math.floor(transport.beat / beatsPerBar(view.song)) + 1 : undefined;
+    this.#song.playingBar = transport.playing && !transport.pattern ? Math.floor(transport.beat / beatsPerBar(view.song)) + 1 : undefined;
     const entries = view.conversation.entries;
     // Compaction replaces the head of the transcript: render it again from the start.
     if (this.#rendered.some((id, i) => entries[i]?.id !== id)) {
@@ -579,7 +713,9 @@ class ComposerTui {
         : live.run
           ? 'Composing…'
           : '';
-    const playing = transport.playing
+    const playing = transport.playing && transport.pattern
+      ? green(`▶ ${transport.pattern} on its own ${gray('· /stop')}`)
+      : transport.playing
       ? green(`▶ bar ${this.#song.playingBar}${transport.range?.loop ? ' (looping)' : ''} ${gray(`→ ${outputsSummary(view)} · /stop`)}`)
       : '';
     this.#status.text = [status ? yellow(`${status} ${gray('(esc to stop)')}`) : '', playing].filter(Boolean).join('   ');
@@ -589,6 +725,28 @@ class ComposerTui {
     const cost = totalCost(usage);
     this.#footer.text = gray(`${view.session.name} ${view.version.label} · ${model ? model.modelId : 'no model'} · ${cost} · enter send · esc stop agent · /play [5-8] · /loop · /stop · /ports · /model · ctrl+c quit`);
     this.ui.requestRender();
+  }
+
+  /** A component in place of the prompt, taking the keys until `back()`. */
+  mount(component: Component): () => void {
+    const back = () => {
+      this.#selecting = false;
+      this.#dock.clear();
+      this.#dock.addChild(this.editor);
+      this.ui.setFocus(this.editor);
+      this.ui.requestRender();
+    };
+    this.#selecting = true;
+    this.#dock.clear();
+    this.#dock.addChild(component);
+    this.ui.setFocus(component);
+    this.ui.requestRender();
+    return back;
+  }
+
+  /** The latest view, for components that draw from it. */
+  get latest(): StudioView | undefined {
+    return this.#latest;
   }
 
   /** A list in place of the prompt; enter picks, esc goes back. */
@@ -669,6 +827,46 @@ export const runTui = Effect.gen(function* () {
     return studio.setPort(m[2] === 'default' ? '' : m[2], track);
   };
 
+  // Every pattern, narrowed by typing; picking one shows its notes.
+  const showPattern = (id: string) => {
+    let back = () => {};
+    const panel: PatternPanel = new PatternPanel(id, () => tui.latest, {
+      play: (p) => run(studio.playPattern(p)),
+      stop: () => run(studio.stop),
+      step: (p, by) => {
+        const patterns = tui.latest?.song.patterns ?? [];
+        const at = patterns.findIndex((x) => x.id === p);
+        const next = patterns[(at + by + patterns.length) % patterns.length];
+        if (next) panel.id = next.id;
+        tui.ui.requestRender();
+      },
+      close: () => back(),
+    });
+    panel.terminalRows = () => tui.ui.terminal.rows;
+    back = tui.mount(panel);
+  };
+  const pickPattern = (filter: string) =>
+    Effect.gen(function* () {
+      const { song } = yield* SubscriptionRef.get(studio.view);
+      if (!song.patterns.length) return yield* studio.notify('info', 'No patterns yet.');
+      const exact = song.patterns.find((p) => p.id === filter.trim());
+      if (exact) return yield* Effect.sync(() => showPattern(exact.id));
+      yield* Effect.sync(() => {
+        let back = () => {};
+        const list = new FilterList(
+          `Patterns (${song.patterns.length}) · type to narrow`,
+          song.patterns.map((p) => ({ value: p.id, label: `${p.id} ${p.name}`, description: patternSummary(song, p) })),
+          filter,
+          (id) => {
+            back();
+            showPattern(id);
+          },
+          () => back(),
+        );
+        back = tui.mount(list);
+      });
+    });
+
   // Every version as a tree; picking one switches to it.
   const pickVersion = Effect.gen(function* () {
     const versions = yield* studio.versions;
@@ -699,6 +897,8 @@ export const runTui = Effect.gen(function* () {
         redo: () => run(studio.redo),
         fork: (name) => run(studio.fork(name)),
         versions: () => run(pickVersion),
+        patterns: (filter) => run(pickPattern(filter)),
+        playPattern: (ref) => run(studio.playPattern(ref)),
         error: (text) => run(studio.notify('warning', text)),
         exit: () => run(Deferred.succeed(quit, undefined)),
       });

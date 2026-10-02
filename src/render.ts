@@ -69,3 +69,21 @@ export function renderSong(song: Song | SongDraft, range: Range, defaultPort: st
 export function outputsOf(song: Song | SongDraft, defaultPort: string): string[] {
   return [...new Set([defaultPort, ...song.tracks.flatMap((t) => (t.port ? [t.port] : []))])];
 }
+
+/**
+ * One pattern on its own, to loop: on the track it is written for, else the
+ * first track that plays it, else channel 1 of the default output.
+ */
+export function renderPattern(song: Song | SongDraft, patternId: string, defaultPort: string): Rendered {
+  const pattern = song.patterns.find((p) => p.id === patternId);
+  if (!pattern) return { events: [], length: 0 };
+  const track =
+    song.tracks.find((t) => t.number === pattern.track) ?? song.tracks.find((t) => t.clips.some((c) => c.pattern === patternId));
+  const ch = (track?.channel ?? 1) - 1;
+  const out = track?.port ?? defaultPort;
+  const events: RenderEvent[] = [{ beat: 0, out, data: [0xc0 | ch, track?.program ?? 0] }];
+  for (const n of [...pattern.notes].sort((a, b) => a.start - b.start)) {
+    events.push({ beat: n.start, out, data: [0x90 | ch, n.pitch, n.velocity], duration: Math.min(n.duration, pattern.lengthBeats - n.start) });
+  }
+  return { events, length: pattern.lengthBeats };
+}

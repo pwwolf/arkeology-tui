@@ -363,6 +363,8 @@ How to work:
 /** Playback and MIDI outputs; the Studio provides it. Answers are for the model. */
 export interface Transport {
   readonly play: (range: { fromBar: number; toBar?: number | undefined; loop: boolean }) => Promise<string>;
+  /** Loop one pattern on its own. */
+  readonly playPattern: (ref: string) => Promise<string>;
   readonly stop: () => Promise<string>;
   /** Look for MIDI outputs now and say which tracks play to each. */
   readonly ports: () => Promise<string>;
@@ -373,18 +375,20 @@ function playbackTools(transport: Transport) {
     fromBar: opt(Bar, 'First bar to play (default 1)'),
     toBar: opt(Bar, 'Last bar to play (default: the end of the song)'),
     loop: opt(Schema.Boolean, 'Repeat the bars until stopped (default false)'),
+    pattern: opt(Schema.String, 'Instead of the song, loop this one pattern (id or name) on its own, e.g. to let the user hear what you just wrote'),
   });
   const decodePlay = Schema.decodeUnknownResult(Schema.toCodecJson(PlayIn));
   // Playback is not replayed after a crash: the model hears that it was interrupted instead.
   const play = defineTool({
     name: 'play',
-    description: 'Play the song out to the MIDI output, from a bar to a bar, optionally looping. Only when the user asks to hear it.',
+    description: 'Play the song out to the MIDI outputs, from a bar to a bar, optionally looping; or loop one pattern on its own. Only when the user asks to hear something.',
     parameters: parametersOf(PlayIn),
     execute: async (args) => {
       const input = decodePlay(args);
       if (Result.isFailure(input)) throw new Error(`invalid input for play: ${input.failure.message}`);
-      const { fromBar = 1, toBar, loop = false } = input.success;
-      return { content: [{ type: 'text', text: await transport.play({ fromBar, toBar, loop }) }] };
+      const { fromBar = 1, toBar, loop = false, pattern } = input.success;
+      const text = pattern ? await transport.playPattern(pattern) : await transport.play({ fromBar, toBar, loop });
+      return { content: [{ type: 'text', text }] };
     },
   });
   const stop = defineTool({

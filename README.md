@@ -35,12 +35,23 @@ turn), <kbd>esc</kbd> stops the agent, `/model sonnet` picks a model,
 <kbd>ctrl+c</kbd> quits. Your work is saved as you go; `--continue` brings it
 back.
 
+## Patterns
+
+`/patterns` lists every pattern with its length and where it plays. Pick one
+to see its notes: drums as the grid they were written in, everything else as a
+piano roll that zooms out to fit (16ths, then 8ths, beats...). In that view,
+<kbd>enter</kbd> loops the pattern on its own, <kbd>↑</kbd>/<kbd>↓</kbd> step
+through the patterns, and <kbd>esc</kbd> closes it. It follows edits as they
+happen, so you can watch the agent rewrite a pattern while it loops.
+
 ## Playing
 
 | Command | |
 | --- | --- |
 | `/play` | play the song from bar 1 |
 | `/play 5` · `/play 5-8` | from bar 5 · bars 5 to 8 |
+| `/play p3` | loop pattern p3 on its own, on its track's sound |
+| `/patterns` · `/patterns bass` | every pattern (type to narrow): where it plays; pick one to see its notes |
 | `/loop` · `/loop 5-8` | the same, repeating until `/stop` |
 | `/stop` | stop |
 | `/mcp` | reconnect the apps in `mcp.json` and say which are connected |
@@ -140,6 +151,7 @@ TypeScript run directly by Node (type stripping), written with
 | `src/sessions.ts` | `Sessions` service: session files and their lock |
 | `src/config.ts` | `AppConfig`: `ARK_DATA_DIR`, `ARK_MODEL`, `.env` loading |
 | `src/render.ts` | song → timed MIDI messages for a range of bars, each for its track's output |
+| `src/patternview.ts` | a pattern for people: where it's used, its notes as a grid or piano roll |
 | `src/ports.ts` | which MIDI outputs exist and which tracks play to each |
 | `src/mcp.ts` | `McpServers` service: other apps' MCP tools for the agent |
 | `src/versions.ts` | versions: undo, redo and forks as conversations, and their tree |
