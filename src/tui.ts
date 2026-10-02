@@ -33,6 +33,8 @@ import { Deferred, Effect, Stream, SubscriptionRef } from 'effect';
 import { soundName } from './gm.ts';
 import { barWindow, clipLabel, columnOf, layout, ruler, runs } from './arrangement.ts';
 import { beatsPerBar, type SongDraft, songBars } from './song.ts';
+import { AppConfig } from './config.ts';
+import { PromptHistory } from './history.ts';
 import { portUsers } from './ports.ts';
 import { agentOf, Studio, type StudioView } from './studio.ts';
 import { SONG_OPEN } from './tools.ts';
@@ -394,6 +396,8 @@ class ComposerTui {
   readonly #transcript: ScrollView;
   #rendered: number[] = [];
   #selecting = false;
+  /** Saved prompt history, so up recalls what you typed in earlier runs. */
+  history: PromptHistory | undefined;
   /** The last view shown, for argument completions. */
   #latest: StudioView | undefined;
 
@@ -403,6 +407,7 @@ class ComposerTui {
       const trimmed = text.trim();
       if (!trimmed) return;
       this.editor.addToHistory(trimmed);
+      this.history?.add(trimmed);
       this.editor.setText('');
       if (trimmed === '/quit' || trimmed === '/exit') return handlers.exit();
       const [command = '', ...rest] = trimmed.split(/\s+/);
@@ -524,6 +529,12 @@ class ComposerTui {
     ];
   }
 
+  /** Load earlier runs' prompt history; up then recalls them, newest first. */
+  restoreHistory(history: PromptHistory) {
+    this.history = history;
+    for (const text of history.load()) this.editor.addToHistory(text);
+  }
+
   start() {
     this.ui.start();
   }
@@ -606,6 +617,7 @@ class ComposerTui {
 /** Run the TUI until the user quits. Work in flight keeps going in the session and resumes on the next open. */
 export const runTui = Effect.gen(function* () {
   const studio = yield* Studio;
+  const { dataDir } = yield* AppConfig;
   const quit = yield* Deferred.make<void>();
   const run = Effect.runForkWith(yield* Effect.context<never>());
   let tui!: ComposerTui;
@@ -690,6 +702,7 @@ export const runTui = Effect.gen(function* () {
         error: (text) => run(studio.notify('warning', text)),
         exit: () => run(Deferred.succeed(quit, undefined)),
       });
+      t.restoreHistory(new PromptHistory(dataDir));
       t.start();
       return t;
     }),
