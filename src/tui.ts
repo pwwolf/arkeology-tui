@@ -36,6 +36,7 @@ import {
 import { Deferred, Effect, Stream, SubscriptionRef } from 'effect';
 import { soundName } from './gm.ts';
 import { barWindow, clipLabel, columnOf, layout, ruler, runs } from './arrangement.ts';
+import { metronome } from './metronome.ts';
 import { patternSummary, roll } from './patternview.ts';
 import { beatsPerBar, isDrumPattern, type SongDraft, songBars } from './song.ts';
 import { AppConfig } from './config.ts';
@@ -274,6 +275,29 @@ class SongTerminal extends ProcessTerminal {
       onInput(data);
     }, onResize);
   }
+}
+
+/** While playing: the tempo, a swinging pendulum and a light per beat of the bar. Nothing when stopped. */
+class MetronomeLine implements Component {
+  view: StudioView | undefined;
+
+  render(width: number): string[] {
+    const t = this.view?.transport;
+    const song = this.view?.song;
+    if (!t?.playing || !song) return [];
+    const bpb = song.timeSignature.beats;
+    // Beats of the song's time signature: in 6/8 the metronome counts eighths.
+    const beat = (t.beat * song.timeSignature.unit) / 4;
+    const m = metronome(beat, bpb);
+    const downbeat = m.beat === 0;
+    const bobColour = m.tick ? (downbeat ? (x: string) => bold(yellow(x)) : (x: string) => bold(green(x))) : green;
+    const pendulum = [...m.pendulum].map((c) => (c === '●' ? bobColour(c) : gray(c))).join('');
+    const lights = Array.from({ length: bpb }, (_, i) => (i === m.beat ? (i === 0 ? yellow('■') : green('■')) : gray('□'))).join(' ');
+    const where = t.pattern ? `${t.pattern} · ${m.position.replace('bar', 'loop bar')}` : m.position;
+    return [truncateToWidth(` ${bold(`♩ ${song.bpm}`)}  ${pendulum}  ${lights}  ${gray(where)}`, width)];
+  }
+
+  invalidate(): void {}
 }
 
 /** One line that changes, cut to the width. */
@@ -517,6 +541,7 @@ export function parseRange(arg: string, loop: boolean): { fromBar: number; toBar
 class ComposerTui {
   readonly #terminal = new SongTerminal();
   readonly ui = new TuiAltScreen(this.#terminal, false);
+  readonly #metronome = new MetronomeLine();
   readonly #song = new SongPanel();
   readonly #history = new Container();
   readonly #live = new Container();
@@ -596,9 +621,10 @@ class ComposerTui {
     content.addChild(new Spacer(1));
     this.#transcript = new ScrollView(content, { follow: 'end', primary: true, overscroll: 'chain' });
     this.#dock.addChild(this.editor);
-    for (const c of [this.#song, this.#history, this.#live, this.#notices, this.#status, this.#dock, this.#footer]) this.ui.addChild(c);
+    for (const c of [this.#metronome, this.#song, this.#history, this.#live, this.#notices, this.#status, this.#dock, this.#footer]) this.ui.addChild(c);
     this.ui.setLayoutRoot(
       new VStack([
+        { component: this.#metronome, basis: 'auto', grow: 0, shrink: 0, minSize: 0 },
         { component: this.#song, basis: 'auto', grow: 0, shrink: 1, minSize: 0 },
         { component: this.#transcript, basis: 0, grow: 1, shrink: 1, minSize: 1 },
         { component: this.#notices, basis: 'auto', grow: 0, shrink: 1, minSize: 0 },
@@ -681,6 +707,7 @@ class ComposerTui {
 
   apply(view: StudioView) {
     this.#latest = view;
+    this.#metronome.view = view;
     this.#song.song = view.song;
     const transport = view.transport;
     this.#song.outputs = trackOutputs(view);

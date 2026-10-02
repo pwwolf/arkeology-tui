@@ -30,6 +30,10 @@ npm start -- --session verse-idea # open or start a named session
 npm run check                     # typecheck + tests
 ```
 
+While anything plays, a metronome runs along the top: the tempo, a pendulum
+that reaches each end of its swing on the beat, and a light for each beat of
+the bar.
+
 Keys: <kbd>enter</kbd> sends (while the agent works, it steers the current
 turn), <kbd>esc</kbd> stops the agent, `/model sonnet` picks a model,
 <kbd>ctrl+c</kbd> quits. Your work is saved as you go; `--continue` brings it
@@ -175,6 +179,7 @@ TypeScript run directly by Node (type stripping), written with
 | `src/render.ts` | song → timed MIDI messages for a range of bars, each for its track's output |
 | `src/patternview.ts` | a pattern for people: where it's used, its notes as a grid or piano roll |
 | `src/automation.ts` | automation: CC ramps on clips, split across clips, moving with them |
+| `src/metronome.ts` | the metronome shown while playing |
 | `src/ports.ts` | which MIDI outputs exist and which tracks play to each |
 | `src/mcp.ts` | `McpServers` service: other apps' MCP tools for the agent |
 | `src/versions.ts` | versions: undo, redo and forks as conversations, and their tree |

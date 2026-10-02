@@ -198,7 +198,8 @@ function tick(now: number) {
   lastAbs = abs;
   releaseDue(abs);
 
-  if (now - lastPositionPost > 50) {
+  // About 30 times a second: enough for a smooth metronome on screen.
+  if (now - lastPositionPost > 33) {
     lastPositionPost = now;
     post({ type: 'position', beat: pos, playing: true });
   }
