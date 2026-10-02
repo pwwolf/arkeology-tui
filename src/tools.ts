@@ -1,0 +1,431 @@
+// The agent's composing tools and system prompt, as one pi-durable extension.
+//
+// The song is a rewindable document of the conversation: forking a
+// conversation forks the song as it was at that point. Every tool input is an
+// Effect Schema. Its JSON Schema is what the model sees, and decoding with the
+// schema is the final check before the edit runs.
+//
+// An edit runs on a copy of the song, is validated, and is committed together
+// with a memo of its answer under the call's task. A call interrupted by a
+// crash replays safely: if its commit landed, the replay finds the memo and
+// answers the same way without editing twice.
+
+import { Type } from '@earendil-works/pi-ai';
+import { defineDoc, defineExtension, defineTool, GenerationTask, hook, section } from '@earendil-works/pi-durable';
+import { dropEarlierReasoning } from './reasoning.ts';
+import type { ConversationId, TaskId, ToolExecutionApi } from '@earendil-works/pi-durable';
+import { Effect, Result, Schema } from 'effect';
+import { DRUM_NAMES, GM_DRUM_KITS, findSounds, soundName } from './gm.ts';
+import {
+  Bar,
+  Beats,
+  Channel,
+  Length,
+  Midi7,
+  buildNotes,
+  createPattern,
+  deletePattern,
+  describePattern,
+  describeSong,
+  editPattern,
+  emptySong,
+  findPattern,
+  isDrumPattern,
+  isDrumTrack,
+  placePattern,
+  removeClips,
+  setTrack,
+  validateSong,
+  writeNotes,
+  type SongDraft,
+  type SongError,
+} from './song.ts';
+
+export const SongDoc = defineDoc<SongDraft>({
+  kind: 'ark.song',
+  version: 1,
+  scope: 'conversation',
+  history: 'rewindable',
+  fork: 'asOf',
+  initial: emptySong,
+});
+
+/** The answer of an edit that committed, kept with its task so a replay does not edit twice. */
+const Applied = defineDoc<{ done: boolean; text: string }>({
+  kind: 'ark.applied',
+  version: 1,
+  scope: 'task',
+  initial: () => ({ done: false, text: '' }),
+});
+
+// ---------------------------------------------------------------- the tool helper
+
+interface SongToolSpec<S extends Schema.Codec<any, any, never, never>> {
+  readonly name: string;
+  readonly description: string;
+  readonly input: S;
+  /** Reads never change the song. */
+  readonly read?: boolean;
+  readonly run: (song: SongDraft, input: S['Type']) => Effect.Effect<string, SongError>;
+}
+
+/**
+ * JSON Schema for the model, from the canonical JSON form of an input schema.
+ * Providers require an object schema. Effect renders an empty Struct, a tool
+ * without inputs, as "anything but null", so that becomes an empty object.
+ */
+function parametersOf(input: Schema.Top) {
+  let schema = Schema.toJsonSchemaDocument(input).schema as Record<string, unknown>;
+  if (schema.type !== 'object') {
+    if (!(input.ast._tag === 'Objects' && input.ast.propertySignatures.length === 0)) {
+      throw new Error(`a tool's input must be a Struct, got ${JSON.stringify(schema)}`);
+    }
+    schema = { type: 'object', properties: {}, additionalProperties: false };
+  }
+  return Type.Unsafe<Record<string, unknown>>(schema);
+}
+
+function songTool<S extends Schema.Codec<any, any, never, never>>(spec: SongToolSpec<S>) {
+  return defineTool({
+    name: spec.name,
+    description: spec.description,
+    parameters: parametersOf(spec.input),
+    replay: 'safe',
+    // Edits in one round build on each other ("create a pattern, then place it"), so they run in order.
+    executionMode: 'sequential',
+    execute: async (args, api, context) => {
+      const input = Schema.decodeUnknownResult(Schema.toCodecJson(spec.input))(args);
+      if (Result.isFailure(input)) throw new Error(`invalid input for ${spec.name}: ${input.failure.message}`);
+      // A SongError thrown in the commit discards it and becomes an error result the model can act on.
+      const text = await api.commit((tx) => commitEdit(tx, api.conversationId, api.taskId, spec, input.success), context);
+      return { content: [{ type: 'text', text }] };
+    },
+  });
+}
+
+export type Tx = Parameters<Parameters<ToolExecutionApi['commit']>[0]>[0];
+
+async function commitEdit<S extends Schema.Codec<any, any, never, never>>(
+  tx: Tx,
+  conversationId: ConversationId,
+  taskId: TaskId,
+  spec: SongToolSpec<S>,
+  input: S['Type'],
+): Promise<string> {
+  const memo = await tx.doc(Applied, taskId);
+  if (memo.done) return memo.text;
+  const text = await applySongEdit(tx, conversationId, (song) => spec.run(song, input), spec.read);
+  if (!spec.read) {
+    memo.done = true;
+    memo.text = text;
+  }
+  return text;
+}
+
+/**
+ * Run an edit on a copy of the conversation's song inside a commit, check the
+ * result, and write it back. A failed edit throws its message and changes nothing.
+ */
+export async function applySongEdit(
+  tx: Tx,
+  conversationId: ConversationId,
+  run: (song: SongDraft) => Effect.Effect<string, SongError>,
+  read = false,
+): Promise<string> {
+  const draft = await tx.doc(SongDoc, conversationId);
+  const working: SongDraft = JSON.parse(JSON.stringify(draft));
+  const result = Effect.runSync(Effect.result(run(working).pipe(Effect.tap(() => (read ? Effect.void : validateSong(working))))));
+  if (Result.isFailure(result)) throw new Error(result.failure.message);
+  if (!read) replaceContents(draft, working);
+  return result.success;
+}
+
+function replaceContents(draft: Record<string, unknown>, next: Record<string, unknown>) {
+  for (const key of Object.keys(draft)) if (!(key in next)) delete draft[key];
+  Object.assign(draft, next);
+}
+
+// ---------------------------------------------------------------- inputs
+
+const describe = <S extends Schema.Top>(s: S, description: string) => s.annotate({ description }) as S;
+const opt = <S extends Schema.Top>(s: S, description: string) => Schema.optional(describe(s, description));
+
+const NoteIn = Schema.Struct({
+  pitch: describe(Schema.Union([Schema.String, Midi7]), 'Pitch name like C4, F#3, Bb2 (C4 is middle C), a drum name like kick, or a MIDI number'),
+  start: describe(Beats, 'Start in beats from the start of the pattern'),
+  duration: describe(Length, 'Length in beats'),
+  velocity: opt(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 127 })), 'Loudness 1-127'),
+});
+
+const ChordIn = Schema.Struct({
+  symbol: describe(Schema.String, 'Chord symbol: C, Am, G7, Fmaj7, Dm7, Bdim, Esus4, C/E ...'),
+  beats: describe(Length, 'How many beats the chord lasts'),
+});
+
+const DrumRowIn = Schema.Struct({
+  sound: describe(Schema.String, `Drum: ${DRUM_NAMES.join(', ')}`),
+  steps: describe(Schema.String, 'One character per step from beat 0: x hit, X accent, o ghost, . rest; | and spaces are ignored. "x...x...x...x..." is four on the floor in 16ths'),
+});
+
+const NotesFields = {
+  drums: opt(Schema.Array(DrumRowIn), 'Drum grid, one row per drum; for drum tracks'),
+  stepBeats: opt(Length, 'Length of a drum grid step in beats (default 0.25, a 16th note)'),
+  notes: opt(Schema.Array(NoteIn), 'Notes to write'),
+  chords: opt(Schema.Array(ChordIn), 'A chord progression, laid end to end from beat 0'),
+  octave: opt(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 8 })), 'Octave of the chord roots (default 4)'),
+  velocity: opt(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 127 })), 'Default loudness (default 90)'),
+  voiceLeading: opt(Schema.Boolean, 'Invert chords to move smoothly between them (default true)'),
+};
+
+const PatternRef = describe(Schema.String, 'Pattern id (p1) or name');
+const TrackNumber = describe(Bar, 'Track number, from 1');
+
+// ---------------------------------------------------------------- tools
+
+const getSong = songTool({
+  name: 'get_song',
+  description: 'The song overview: tempo, tracks with their sounds and clips, and patterns.',
+  input: Schema.Struct({}),
+  read: true,
+  run: (song) => Effect.succeed(describeSong(song)),
+});
+
+const getPattern = songTool({
+  name: 'get_pattern',
+  description: "A pattern's notes, grouped by the beat they start on.",
+  input: Schema.Struct({ pattern: PatternRef }),
+  read: true,
+  run: (song, { pattern }) => Effect.map(findPattern(song, pattern), (p) => describePattern(p, isDrumPattern(song, p))),
+});
+
+const findSound = songTool({
+  name: 'find_sound',
+  description: 'Search the General MIDI sounds by words, e.g. "pad", "synth bass", "strings", "drums". Returns program numbers for set_track.',
+  input: Schema.Struct({ query: describe(Schema.String, 'Words to match against sound and family names') }),
+  read: true,
+  run: (_, { query }) => {
+    const lines = findSounds(query).map((h) => `${h.program}: ${h.name} (${h.family})`);
+    if (/drum|kit|beat|percussion/i.test(query)) {
+      lines.unshift(
+        `Drum kits (set_track with drums: true and one of these programs): ${Object.entries(GM_DRUM_KITS).map(([p, n]) => `${p}: ${n}`).join(', ')}`,
+      );
+    }
+    return Effect.succeed(lines.length ? lines.join('\n') : `No sound matches "${query}".`);
+  },
+});
+
+const setSong = songTool({
+  name: 'set_song',
+  description: 'Change the song name, tempo, key or time signature.',
+  input: Schema.Struct({
+    name: opt(Schema.String, 'Song name'),
+    bpm: opt(Schema.Finite.check(Schema.isBetween({ minimum: 20, maximum: 400 })), 'Tempo in beats per minute'),
+    key: opt(Schema.String, 'Key, e.g. "C major" or "A minor"'),
+    beatsPerBar: opt(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 32 })), 'Time signature top number'),
+    port: opt(Schema.String, 'The default MIDI output, for tracks without their own: part of its name from list_midi_ports'),
+  }),
+  run: (song, input) =>
+    Effect.sync(() => {
+      if (input.name !== undefined) song.name = input.name;
+      if (input.bpm !== undefined) song.bpm = input.bpm;
+      if (input.key !== undefined) song.key = input.key;
+      if (input.beatsPerBar !== undefined) song.timeSignature.beats = input.beatsPerBar;
+      if (input.port !== undefined) song.port = input.port;
+      return describeSong(song).split('\n')[0];
+    }),
+});
+
+const setTrackTool = songTool({
+  name: 'set_track',
+  description:
+    'Create a track or change one: its sound (a General MIDI program; use find_sound), name or MIDI channel. A new track takes the next free channel. For drums, set drums: true; the program then picks the drum kit.',
+  input: Schema.Struct({
+    track: TrackNumber,
+    drums: opt(Schema.Boolean, 'Make this a drum track (MIDI channel 10), or a melodic one again with false'),
+    port: opt(Schema.String, 'The MIDI output this track plays to: part of its name from list_midi_ports, e.g. "microfreak"; "" for the default output'),
+    program: opt(Midi7, 'General MIDI program 0-127; on a drum track, the kit (0 Standard, 25 TR-808 ...)'),
+    name: opt(Schema.String, 'Track name'),
+    channel: opt(Channel, 'MIDI channel 1-16'),
+  }),
+  run: (song, { track, ...patch }) =>
+    Effect.map(setTrack(song, track, patch), (t) =>
+      (isDrumTrack(t)
+        ? `Track ${t.number} "${t.name}" is a drum track: ${soundName(t)} on channel ${t.channel}`
+        : `Track ${t.number} "${t.name}" plays ${soundName(t)} (program ${t.program}) on channel ${t.channel}`) +
+      (t.port ? ` of the output matching "${t.port}".` : '.'),
+    ),
+});
+
+const createPatternTool = songTool({
+  name: 'create_pattern',
+  description:
+    'Create a pattern of notes. Give notes, a chord progression, or both. A pattern is not in the arrangement until place_pattern puts it there; give a track to say which track it is written for.',
+  input: Schema.Struct({
+    name: describe(Schema.String, 'Short descriptive name, e.g. "pad chords verse"'),
+    lengthBeats: describe(Length, 'Length in beats; one 4/4 bar is 4'),
+    track: opt(Bar, 'The track this pattern is for'),
+    ...NotesFields,
+  }),
+  run: (song, input) =>
+    Effect.gen(function* () {
+      const notes = yield* buildNotes(input);
+      const pattern = yield* createPattern(song, { name: input.name, lengthBeats: input.lengthBeats, notes, track: input.track });
+      return `Created ${describePattern(pattern, isDrumPattern(song, pattern))}`;
+    }),
+});
+
+const writeNotesTool = songTool({
+  name: 'write_notes',
+  description: "Replace a pattern's notes, or add to them, from notes and/or a chord progression.",
+  input: Schema.Struct({
+    pattern: PatternRef,
+    mode: describe(Schema.Literals(['replace', 'add']), 'replace the notes, or add to them'),
+    ...NotesFields,
+  }),
+  run: (song, input) =>
+    Effect.gen(function* () {
+      const notes = yield* buildNotes(input);
+      const pattern = yield* writeNotes(song, input.pattern, notes, input.mode);
+      return `Updated ${describePattern(pattern, isDrumPattern(song, pattern))}`;
+    }),
+});
+
+const editPatternTool = songTool({
+  name: 'edit_pattern',
+  description: 'Rename a pattern, change its length, or assign it to a track.',
+  input: Schema.Struct({
+    pattern: PatternRef,
+    name: opt(Schema.String, 'New name'),
+    lengthBeats: opt(Length, 'New length in beats'),
+    track: opt(Bar, 'Assign the pattern to this track'),
+  }),
+  run: (song, { pattern, ...patch }) =>
+    Effect.map(editPattern(song, pattern, patch), (p) => `${p.id} "${p.name}" · ${p.lengthBeats} beats${p.track !== undefined ? ` · for track ${p.track}` : ''}`),
+});
+
+const placePatternTool = songTool({
+  name: 'place_pattern',
+  description:
+    'Put a pattern in the arrangement on a track starting at a bar (bars count from 1). It replaces clips it overlaps on that track. With more bars than the pattern, it loops.',
+  input: Schema.Struct({
+    pattern: PatternRef,
+    bar: describe(Bar, 'First bar, from 1'),
+    track: opt(Bar, "Track number; defaults to the pattern's track"),
+    bars: opt(Bar, "How many bars it plays; defaults to the pattern's length"),
+  }),
+  run: (song, input) =>
+    Effect.map(placePattern(song, input), ({ track, clip, pattern }) => {
+      const last = clip.bar + clip.bars - 1;
+      return `Placed ${pattern.id} "${pattern.name}" on track ${track.number} at bar ${clip.bar}${last > clip.bar ? `-${last}` : ''}.`;
+    }),
+});
+
+const removeClipsTool = songTool({
+  name: 'remove_clips',
+  description: 'Remove what plays on a track in a range of bars. The patterns themselves are kept.',
+  input: Schema.Struct({
+    track: TrackNumber,
+    fromBar: describe(Bar, 'First bar'),
+    toBar: opt(Bar, 'Last bar (default: fromBar)'),
+  }),
+  run: (song, input) => Effect.map(removeClips(song, input.track, input.fromBar, input.toBar), (n) => `Removed ${n} clip(s).`),
+});
+
+const deletePatternTool = songTool({
+  name: 'delete_pattern',
+  description: 'Delete a pattern and every clip of it in the arrangement. Only when the user asks for it.',
+  input: Schema.Struct({ pattern: PatternRef }),
+  run: (song, { pattern }) => Effect.map(deletePattern(song, pattern), (p) => `Deleted ${p.id} "${p.name}".`),
+});
+
+// ---------------------------------------------------------------- prompt
+
+const GUIDE = `You are the composing assistant in ark-tui, a terminal music composer. The user builds songs by talking to you; you make the changes with your tools.
+
+How the song works:
+- Tracks are numbered from 1. Each plays one General MIDI sound (program) on a MIDI channel. Use find_sound to turn a description like "synth pad" into a program.
+- A pattern is a short phrase of notes. Time inside a pattern is in beats (quarter notes) from 0. A pattern can be assigned to the track it is written for.
+- The arrangement places patterns on tracks at bars. Bars count from 1. A clip longer than its pattern loops it.
+- Middle C is C4 (MIDI 60).
+
+How to work:
+- Each user message ends with a <song> block: the song as it was when the user sent it. Your tool results since then say what changed; call get_song if you need the whole song again.
+- "That pattern", "it" and the like refer to what you or the user made or mentioned most recently.
+- For chords, use the chords input and let voice leading keep them smooth. Write melodies and bass lines as notes.
+- Drums go on a drum track (set_track with drums: true). Write drum patterns with the drums grid, one row per drum, in 16ths.
+- Unless asked, new patterns are not placed in the arrangement.
+- Each track plays to a MIDI output: its own (set_track port) or the song's default (set_song port). When the user names a device ("send the bass to the MicroFreak"), call list_midi_ports and use part of that output's name. A hardware synth plays its own sound, so its program may not matter; keep the channel the device listens on.
+- Play only when the user asks to hear something. Edits made while the song plays are heard on the next pass.
+- Reply in one or two short sentences: what you made or changed, and anything you had to guess.`;
+
+// ---------------------------------------------------------------- playback
+
+/** Playback and MIDI outputs; the Studio provides it. Answers are for the model. */
+export interface Transport {
+  readonly play: (range: { fromBar: number; toBar?: number | undefined; loop: boolean }) => Promise<string>;
+  readonly stop: () => Promise<string>;
+  /** Look for MIDI outputs now and say which tracks play to each. */
+  readonly ports: () => Promise<string>;
+}
+
+function playbackTools(transport: Transport) {
+  const PlayIn = Schema.Struct({
+    fromBar: opt(Bar, 'First bar to play (default 1)'),
+    toBar: opt(Bar, 'Last bar to play (default: the end of the song)'),
+    loop: opt(Schema.Boolean, 'Repeat the bars until stopped (default false)'),
+  });
+  const decodePlay = Schema.decodeUnknownResult(Schema.toCodecJson(PlayIn));
+  // Playback is not replayed after a crash: the model hears that it was interrupted instead.
+  const play = defineTool({
+    name: 'play',
+    description: 'Play the song out to the MIDI output, from a bar to a bar, optionally looping. Only when the user asks to hear it.',
+    parameters: parametersOf(PlayIn),
+    execute: async (args) => {
+      const input = decodePlay(args);
+      if (Result.isFailure(input)) throw new Error(`invalid input for play: ${input.failure.message}`);
+      const { fromBar = 1, toBar, loop = false } = input.success;
+      return { content: [{ type: 'text', text: await transport.play({ fromBar, toBar, loop }) }] };
+    },
+  });
+  const stop = defineTool({
+    name: 'stop',
+    description: 'Stop playback.',
+    parameters: parametersOf(Schema.Struct({})),
+    execute: async () => ({ content: [{ type: 'text', text: await transport.stop() }] }),
+  });
+  const listPorts = defineTool({
+    name: 'list_midi_ports',
+    description:
+      'Look for MIDI outputs (synths, drum machines, interfaces) now and list them with the tracks that play to each. Use it before sending a track to a device.',
+    parameters: parametersOf(Schema.Struct({})),
+    replay: 'safe',
+    execute: async () => ({ content: [{ type: 'text', text: await transport.ports() }] }),
+  });
+  return [play, stop, listPorts];
+}
+
+// ---------------------------------------------------------------- the extension
+
+const EDIT_TOOLS = [getSong, getPattern, findSound, setSong, setTrackTool, createPatternTool, writeNotesTool, editPatternTool, placePatternTool, removeClipsTool, deletePatternTool];
+
+/** The composing extension; with a transport, the agent can also play the song. */
+export function makeComposer(transport?: Transport) {
+  return defineExtension({
+    name: 'ark.composer',
+    tools: transport ? [...EDIT_TOOLS, ...playbackTools(transport)] : EDIT_TOOLS,
+    sections: [section('guide', () => GUIDE, { tag: false })],
+    hooks: [hook(GenerationTask, { beforeRequest: ({ messages }) => ({ messages: dropEarlierReasoning(messages) }) })],
+  });
+}
+
+/**
+ * The song as a user message carries it. It goes in the message rather than a
+ * system section because providers without mid-conversation system messages
+ * collapse every section into the leading system prompt, where the model would
+ * see the song after its own edits, before it made them.
+ */
+export function songContext(song: SongDraft): string {
+  return `${SONG_OPEN}\nThe song when this message was sent:\n${describeSong(song)}\n</song>`;
+}
+
+export const SONG_OPEN = '<song>';

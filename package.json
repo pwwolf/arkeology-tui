@@ -1,0 +1,33 @@
+{
+  "name": "ark-tui",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Compose music by talking to an agent, in the terminal",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "ark-tui": "src/main.ts"
+  },
+  "scripts": {
+    "start": "node src/main.ts",
+    "test": "node --test 'test/**/*.test.ts'",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "check": "npm run typecheck && npm test"
+  },
+  "dependencies": {
+    "@earendil-works/chord": "^1.0.0",
+    "@earendil-works/pi-ai": "^1.0.0",
+    "@earendil-works/pi-durable": "^1.0.0",
+    "@earendil-works/pi-mcp": "^1.0.0",
+    "@earendil-works/pi-tui": "^1.0.0",
+    "@effect/platform-node": "^4.0.0",
+    "@julusian/midi": "^3.8.1",
+    "effect": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.4",
+    "typescript": "^7.0.2"
+  }
+}

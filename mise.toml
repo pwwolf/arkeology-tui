@@ -1,0 +1,10 @@
+[tools]
+node = "26"
+
+[tasks.start]
+description = "Open a new composing session (--continue reopens the last one)"
+run = "npm start --"
+
+[tasks.check]
+description = "Typecheck and test"
+run = "npm run check"

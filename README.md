@@ -1,0 +1,156 @@
+# ark-tui
+
+Compose music by talking to an agent, in the terminal.
+
+```
+› Assign track 1 to a synth pad
+› Create a 4-beat pattern for pads that's the chords C, G, Am, F
+› Assign that pattern to track 1
+› Add that to the song at measure 5
+```
+
+The song is shown at the top: one row per track, with patterns placed where
+they play. As the song grows, bars get narrower, down to two bars per character; a
+longer song scrolls. Over the song panel, the mouse wheel scrolls tracks (the
+panel takes at most 40% of the screen) and shift+wheel or a sideways scroll
+moves through the bars. `/view 17-32` zooms in. While playing, the view pages
+along with the playhead. The agent edits it with tools; you never touch
+it directly.
+
+## Run it
+
+Needs Node 26 (`mise install`) and an [OpenRouter](https://openrouter.ai) key.
+
+```sh
+npm install
+echo 'OPENROUTER_API_KEY=sk-or-...' > .env
+npm start                         # a new session
+npm start -- --continue           # the most recent session, as you left it
+npm start -- --session verse-idea # open or start a named session
+npm run check                     # typecheck + tests
+```
+
+Keys: <kbd>enter</kbd> sends (while the agent works, it steers the current
+turn), <kbd>esc</kbd> stops the agent, `/model sonnet` picks a model,
+<kbd>ctrl+c</kbd> quits. Your work is saved as you go; `--continue` brings it
+back.
+
+## Playing
+
+| Command | |
+| --- | --- |
+| `/play` | play the song from bar 1 |
+| `/play 5` · `/play 5-8` | from bar 5 · bars 5 to 8 |
+| `/loop` · `/loop 5-8` | the same, repeating until `/stop` |
+| `/stop` | stop |
+| `/mcp` | reconnect the apps in `mcp.json` and say which are connected |
+| `/view 17-32` · `/view` | zoom the song panel into bars 17-32 · show the whole song again |
+| `/ports` | look for MIDI outputs, list what plays to each, pick the default |
+| `/port microfreak` | send every track without its own output to the first output whose name contains "microfreak" |
+| `/port 2 microfreak` · `/port 2 default` | send track 2 there · back to the default |
+
+Type `/` to see the commands; <kbd>tab</kbd> or <kbd>enter</kbd> completes
+them, and `/port` and `/model` complete their arguments too.
+
+You can also ask: "play it from bar 5", "loop bars 1-4", "stop", "what MIDI
+devices are there?", "send the bass to the MicroFreak". Edits made while it
+plays are heard on the next pass.
+
+Each track sends its General MIDI program and notes on its own channel, to its
+own MIDI output or the song's default one. Outputs are matched by part of their
+name, saved with the song, and reconnected when a device is plugged back in;
+while stopped, ark-tui looks for new devices every two seconds. A new song's
+default output is the first whose name contains `FluidSynth` (`ARK_MIDI_PORT`
+changes that). To hear it without hardware:
+
+```sh
+brew install fluid-synth
+fluidsynth -a coreaudio -m coremidi /opt/homebrew/share/fluid-synth/sf2/VintageDreamsWaves-v2.sf2
+```
+
+The clock runs on its own thread (ported from ark-web), timed against an
+absolute clock, so the agent streaming or the UI redrawing can't make a note
+late.
+
+## Other apps' MCP servers
+
+The agent can use the tools of other apps that run an MCP server, such as a
+synth that sets up its own sounds. Then one prompt can do both: "put a 303
+bass on the Arkeology synth and write a bassline for it on track 2" sets up the
+synth through its MCP tools and sends it the notes over MIDI.
+
+List them in `~/.ark-tui/mcp.json`, in Claude Code's format:
+
+```json
+{
+  "mcpServers": {
+    "arkeology": { "type": "http", "url": "http://127.0.0.1:7878/mcp" },
+    "other": { "type": "stdio", "command": "some-mcp-server", "args": [] }
+  }
+}
+```
+
+Their tools reach the agent as `<server>__<tool>` (`arkeology__set_params`),
+with each server's own instructions. An app that isn't running yet connects
+when it is: before your next message, or now with `/mcp`. A call that finds
+the app restarted reconnects once. After a crash, only tools the app marks
+read-only run again; the agent is told the others were interrupted.
+
+## Sessions are durable
+
+A session is one SQLite file, `~/.ark-tui/sessions/<name>.sqlite`, holding the
+conversation and the song together. It is built on
+[Pi Durable](https://earendil.com/posts/pi-durable/): every model response, tool
+call and song edit is committed before the next step. Quit or crash at any
+point (even `kill -9` in the middle of a turn) and `--continue` picks up where
+it stopped. An edit that committed is never applied twice.
+
+The song is a *rewindable* document of the conversation, so a fork of the
+conversation (not exposed in the UI yet) starts with the song as it was at the
+fork point.
+
+## Code
+
+TypeScript run directly by Node (type stripping), written with
+[Effect 4](https://effect.website/).
+
+| File | Holds |
+| --- | --- |
+| `src/song.ts` | the song schema (Effect Schema) and every edit, pure, failing with `SongError` |
+| `src/gm.ts` | General MIDI sound names and search |
+| `src/tools.ts` | the agent's tools and prompt as a pi-durable extension; the song document |
+| `src/studio.ts` | `Studio` service: the Harness, the session's conversation and song as one view |
+| `src/sessions.ts` | `Sessions` service: session files and their lock |
+| `src/config.ts` | `AppConfig`: `ARK_DATA_DIR`, `ARK_MODEL`, `.env` loading |
+| `src/render.ts` | song → timed MIDI messages for a range of bars, each for its track's output |
+| `src/ports.ts` | which MIDI outputs exist and which tracks play to each |
+| `src/mcp.ts` | `McpServers` service: other apps' MCP tools for the agent |
+| `src/reasoning.ts` | drops earlier turns' encrypted reasoning before each request |
+| `src/player.ts`, `src/player-worker.ts` | `Player` service and the MIDI clock thread |
+| `src/tui.ts` | the terminal UI (pi-tui) |
+| `src/main.ts` | command line (`effect/cli`) |
+
+Each tool's input is an Effect Schema. Its JSON Schema is what the model sees,
+and decoding with the schema is the final check before an edit runs. An edit
+runs on a copy of the song, is validated against the song schema, and is
+committed together with a memo of its answer, so a replay after a crash answers
+the same way without editing twice.
+
+The song overview reaches the model inside each user message rather than as a
+system prompt section. Providers that don't support system messages mid-conversation
+(OpenRouter, for one) collapse every section into the leading system prompt,
+where the model would see the song *after* its own edits and conclude they had
+changed nothing.
+
+| Variable | Default | |
+| --- | --- | --- |
+| `OPENROUTER_API_KEY` | | read from the environment or `.env` |
+| `ARK_MODEL` | `anthropic/claude-sonnet-5.5` | the model new sessions start with (OpenRouter id) |
+| `ARK_DATA_DIR` | `~/.ark-tui` | where sessions live |
+| `ARK_MIDI_PORT` | `FluidSynth` | a new song's default output: the first whose name contains this |
+
+## Not done yet
+
+- No filters/CC automation, drums, or note effects.
+- No MIDI input (recording, MIDI learn) and no MIDI clock out to sync devices.
+- No session picker, forking or rewinding in the UI.
