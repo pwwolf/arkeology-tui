@@ -28,6 +28,7 @@ import { beatsPerBar, emptySong, findTrack, setTrack, type SongDraft } from './s
 import { Models } from './models.ts';
 import { applySongEdit, makeComposer, SONG_OPEN, SongDoc, songContext } from './tools.ts';
 import { initialVersions, undoPoint, type VersionItem, versionLabel, VersionsDoc, type VersionsState, versionTree } from './versions.ts';
+import { TitleDoc } from './catalog.ts';
 import { McpServers, type ServerStatus } from './mcp.ts';
 import { Player } from './player.ts';
 import { describePorts, missingOutputs } from './ports.ts';
@@ -53,7 +54,8 @@ export interface ModelChoice extends ModelRef {
 
 /** Everything the TUI renders: plain values, no Harness objects. */
 export interface StudioView {
-  readonly session: { readonly name: string; readonly file: string };
+  /** `title` is what the user named it (/name, --new), if anything. */
+  readonly session: { readonly name: string; readonly file: string; readonly title?: string | undefined };
   readonly conversation: ConversationView;
   readonly song: SongDraft;
   readonly models: readonly ModelChoice[];
@@ -115,6 +117,8 @@ export interface StudioApi {
   readonly redo: Effect.Effect<string>;
   /** A copy of the current version to try something in, optionally named. */
   readonly fork: (name?: string) => Effect.Effect<string>;
+  /** Give the session a name, shown in the footer and --resume, and taken by --session. */
+  readonly rename: (title: string) => Effect.Effect<string>;
   /** Every version, as a tree. */
   readonly versions: Effect.Effect<readonly VersionItem[]>;
   readonly switchVersion: (id: number) => Effect.Effect<string>;
@@ -128,7 +132,12 @@ export class Studio extends Context.Service<Studio, StudioApi>()('ark/Studio') {
 const make = (which: Which) =>
   Effect.gen(function* () {
     const config = yield* AppConfig;
-    const session = yield* (yield* Sessions).open(which);
+    const sessions = yield* Sessions;
+    const session = yield* sessions.open(which);
+    // A session made in this run and never used isn't kept, so it can't become the "latest" that
+    // --continue opens. This runs after the Harness has closed (finalizers run in reverse order).
+    let unused = false;
+    yield* Effect.addFinalizer(() => (session.created && unused ? sessions.discard(session.file) : Effect.void));
 
     const models = yield* Models;
     const player = yield* Player;
@@ -170,6 +179,18 @@ const make = (which: Which) =>
       })) ?? root;
     let conversation: AttachedReplicatedState<ConversationView> = yield* Effect.promise(() => current.viewState(context));
     const readSong = Effect.promise(async () => (await harness.snapshot(SongDoc, current.id, context)) ?? emptySong());
+    // Before the Harness closes: was anything done in this session? A message, a song, a name or a version.
+    yield* Effect.addFinalizer(() =>
+      Effect.promise(async () => {
+        if (!session.created) return;
+        const anything =
+          (await harness.snapshot(TitleDoc, context)) !== undefined ||
+          (await harness.snapshot(VersionsDoc, context)) !== undefined ||
+          (await harness.snapshot(SongDoc, root.id, context)) !== undefined ||
+          (await root.entries({}, 50, undefined, context)).items.some((e) => e.kind === 'pi.user');
+        unused = !anything;
+      }),
+    );
 
     /** Every version's conversation: owned ones (subagents) are not versions. */
     const allConversations = Effect.promise(async () => {
@@ -200,8 +221,13 @@ const make = (which: Which) =>
         return versionLabel(id, ids, (yield* readVersions).names);
       });
 
+    if (session.created && which.kind === 'new' && which.name) {
+      const title = which.name.trim();
+      yield* Effect.promise(() => harness.commit(async (tx) => void ((await tx.doc(TitleDoc)).title = title), context));
+    }
+    const title = (yield* Effect.promise(() => harness.snapshot(TitleDoc, context)))?.title || undefined;
     const view = yield* SubscriptionRef.make<StudioView>({
-      session: { name: session.name, file: session.file },
+      session: { name: session.name, file: session.file, title },
       conversation: conversation.value,
       song: yield* readSong,
       models: models.getModels().map((m) => ({
@@ -323,6 +349,7 @@ const make = (which: Which) =>
       Effect.forkScoped,
     );
 
+    if (session.created && which.kind === 'new' && which.name) yield* notice('info', `New session "${which.name.trim()}".`);
     const auth = yield* Effect.promise(() => models.checkAuth('openrouter'));
     if (auth === undefined) yield* notice('warning', 'Set OPENROUTER_API_KEY (in the environment or a .env file) so the assistant can answer.');
     const model = agentOf(conversation.value).model;
@@ -510,6 +537,14 @@ const make = (which: Which) =>
         );
         return versionTree(infos, { ...(yield* readVersions), current: current.id });
       }),
+      rename: (title) =>
+        Effect.gen(function* () {
+          const name = title.trim();
+          if (!name) return `This session is "${(yield* SubscriptionRef.get(view)).session.title ?? session.name}". /name followed by a name renames it.`;
+          yield* Effect.promise(() => harness.commit(async (tx) => void ((await tx.doc(TitleDoc)).title = name), context));
+          yield* SubscriptionRef.update(view, (v) => ({ ...v, session: { ...v.session, title: name } }));
+          return `Named this session "${name}". --session "${name}" opens it.`;
+        }).pipe(Effect.tap((text) => notice('info', text))),
       switchVersion: (id) =>
         Effect.gen(function* () {
           if (id === current.id) return `Already on ${yield* labelOf(id)}.`;

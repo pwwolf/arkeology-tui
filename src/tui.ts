@@ -393,7 +393,7 @@ export function totalCost(usage: UsageState): string {
 // ---------------------------------------------------------------- lists and patterns
 
 /** A list you can narrow by typing; enter picks, esc goes back. */
-class FilterList extends Container implements Focusable {
+export class FilterList extends Container implements Focusable {
   readonly #input = new Input();
   readonly #listContainer = new Container();
   readonly #items: SelectItem[];
@@ -523,6 +523,7 @@ interface Handlers {
   fork(name: string): void;
   versions(): void;
   patterns(filter: string): void;
+  rename(title: string): void;
   playPattern(ref: string): void;
   error(text: string): void;
   exit(): void;
@@ -573,6 +574,7 @@ class ComposerTui {
       // "/play p3" or "/play bass groove": loop that pattern on its own.
       if (command === '/play' && arg && !/^\d/.test(arg)) return handlers.playPattern(arg);
       if (command === '/patterns') return handlers.patterns(arg);
+      if (command === '/name') return handlers.rename(arg);
       if (command === '/play' || command === '/loop') {
         const range = parseRange(arg, command === '/loop');
         return typeof range === 'string' ? handlers.error(range) : handlers.play(range);
@@ -687,6 +689,7 @@ class ComposerTui {
       { name: 'fork', description: 'Try something in a copy of this version', argumentHint: '[name]' },
       { name: 'versions', description: 'See every version and switch between them' },
       { name: 'mcp', description: "Reconnect the apps in mcp.json (e.g. a synth) whose tools the agent uses" },
+      { name: 'name', description: 'Name this session, for --resume and --session', argumentHint: '<name>' },
       { name: 'quit', description: 'Quit; your session is saved' },
     ];
   }
@@ -752,7 +755,7 @@ class ComposerTui {
     const model = agentOf(view.conversation).model;
     const usage = (view.conversation.docs['pi.usage'] ?? { models: {}, tools: {} }) as UsageState;
     const cost = totalCost(usage);
-    this.#footer.text = gray(`${view.session.name} ${view.version.label} · ${model ? model.modelId : 'no model'} · ${cost} · enter send · esc stop agent · /play [5-8] · /loop · /stop · /ports · /model · ctrl+c quit`);
+    this.#footer.text = gray(`${view.session.title ?? view.session.name} ${view.version.label} · ${model ? model.modelId : 'no model'} · ${cost} · enter send · esc stop agent · /play [5-8] · /loop · /stop · /ports · /model · ctrl+c quit`);
     this.ui.requestRender();
   }
 
@@ -927,6 +930,7 @@ export const runTui = Effect.gen(function* () {
         fork: (name) => run(studio.fork(name)),
         versions: () => run(pickVersion),
         patterns: (filter) => run(pickPattern(filter)),
+        rename: (title) => run(studio.rename(title)),
         playPattern: (ref) => run(studio.playPattern(ref)),
         error: (text) => run(studio.notify('warning', text)),
         exit: () => run(Deferred.succeed(quit, undefined)),

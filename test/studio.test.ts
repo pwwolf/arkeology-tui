@@ -1,7 +1,7 @@
 // The Studio with a scripted model: undo, redo, forks and reopening a session.
 
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -15,27 +15,30 @@ import { McpServers } from '../src/mcp.ts';
 import { Models } from '../src/models.ts';
 import { Player } from '../src/player.ts';
 import { Sessions } from '../src/sessions.ts';
+import { resolve } from '../src/catalog.ts';
 import { Studio, type StudioView } from '../src/studio.ts';
+import type { Which } from '../src/sessions.ts';
 
 const faux = fauxProvider();
 const dataDir = mkdtempSync(join(tmpdir(), 'ark-studio-'));
+const config = () => ({ dataDir, model: { provider: 'faux', modelId: 'faux-1' }, midiPort: 'no-such-port' });
 
-function studioLayer() {
+function studioLayer(which: Which = { kind: 'named', name: 'versions' }) {
   const models = createModels();
   models.setProvider(faux.provider);
-  const config = Layer.succeed(AppConfig, { dataDir, model: { provider: 'faux', modelId: 'faux-1' }, midiPort: 'no-such-port' });
-  return Studio.layer({ kind: 'named', name: 'versions' }).pipe(
+  const appConfig = Layer.succeed(AppConfig, config());
+  return Studio.layer(which).pipe(
     Layer.provide([Sessions.layer, Player.layer, McpServers.layer, Layer.succeed(Models, models)]),
-    Layer.provide(config),
+    Layer.provide(appConfig),
     Layer.provide(NodeServices.layer),
   );
 }
 
-const run = <A>(body: (studio: Studio['Service']) => Effect.Effect<A>) =>
+const run = <A>(body: (studio: Studio['Service']) => Effect.Effect<A>, which?: Which) =>
   Effect.runPromise(
     Effect.gen(function* () {
       return yield* body(yield* Studio);
-    }).pipe(Effect.provide(studioLayer())),
+    }).pipe(Effect.provide(studioLayer(which))),
   );
 
 /** Send a message the model answers with these tool calls, and wait for the turn to end. */
@@ -62,7 +65,9 @@ const lastUser = (v: StudioView) => {
 };
 
 test('undo, redo and fork, and the session reopens where you were', async () => {
-  await run((studio) =>
+  // Made with a name (--new), then reopened by it (--session).
+  await run(
+    (studio) =>
     Effect.gen(function* () {
       const view = () => SubscriptionRef.get(studio.view);
       yield* turn(studio, 'a pad on track 1', [['set_track', { track: 1, program: 89 }]]);
@@ -100,6 +105,7 @@ test('undo, redo and fork, and the session reopens where you were', async () => 
       assert.deepEqual(tracks(yield* view()), ['1:89', '2:0']);
       yield* studio.switchVersion((yield* studio.versions)[1].id);
     }),
+    { kind: 'new', name: 'versions' },
   );
 
   // Reopened: on the fork, with its song.
@@ -111,4 +117,30 @@ test('undo, redo and fork, and the session reopens where you were', async () => 
       assert.equal(lastUser(v), 'make the pad strings');
     }),
   );
+});
+
+test('sessions: unused ones are not kept, names find them, bad names fail', async () => {
+  const sessionsDir = join(dataDir, 'sessions');
+  const files = () => readdirSync(sessionsDir).filter((f) => f.endsWith('.sqlite')).sort();
+  const before = files();
+  // Opened and quit without doing anything: gone.
+  await run(() => Effect.void, { kind: 'new' });
+  assert.deepEqual(files(), before);
+  // Named and used: kept, and found by its name.
+  await run(
+    (studio) =>
+      Effect.gen(function* () {
+        assert.equal((yield* SubscriptionRef.get(studio.view)).session.title, 'Acid Jam');
+        yield* studio.rename('Acid Jam Two');
+      }),
+    { kind: 'new', name: 'Acid Jam' },
+  );
+  assert.ok(files().includes('acid-jam.sqlite'));
+  const find = (name: string) =>
+    Effect.runPromise(resolve(name).pipe(Effect.provide(Sessions.layer.pipe(Layer.provide(Layer.succeed(AppConfig, config())), Layer.provide(NodeServices.layer)))));
+  assert.equal(await find('Acid Jam Two'), 'acid-jam');
+  assert.equal(await find('acid-jam.sqlite'), 'acid-jam');
+  await assert.rejects(find('no such song'), /there is no session "no such song". Sessions: .*"Acid Jam Two" \(acid-jam\)/);
+  // A new session can't take a name that's in use.
+  await assert.rejects(run(() => Effect.void, { kind: 'new', name: 'acid jam' }), /already a session "acid-jam"/);
 });

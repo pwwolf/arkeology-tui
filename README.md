@@ -25,14 +25,22 @@ Needs Node 26 (`mise install`) and an [OpenRouter](https://openrouter.ai) key.
 npm install
 echo 'OPENROUTER_API_KEY=sk-or-...' > .env
 npm start                         # a new session
-npm start -- --continue           # the most recent session, as you left it
-npm start -- --session verse-idea # open or start a named session
+npm start -- --new "Acid Jam"     # a new session with a name
+npm start -- --resume             # pick a session from a list
+npm start -- --continue           # the most recently used session, as you left it
+npm start -- --session "Acid Jam" # an existing session, by its name or file name
 npm run check                     # typecheck + tests
 ```
 
 While anything plays, a metronome runs along the top: the tempo, a pendulum
 that reaches each end of its swing on the beat, and a light for each beat of
 the bar.
+
+`--resume` lists every session with its song, length, tracks, messages, when
+you last used it and your last message; type to narrow, enter opens. `/name`
+names (or renames) the session you're in. `--session` only opens sessions
+that exist: a name that matches none fails and lists the sessions there are.
+A new session you quit without using is not kept.
 
 Keys: <kbd>enter</kbd> sends (while the agent works, it steers the current
 turn), <kbd>esc</kbd> stops the agent, `/model sonnet` picks a model,
@@ -80,6 +88,7 @@ happen, so you can watch the agent rewrite a pattern while it loops.
 | `/patterns` · `/patterns bass` | every pattern (type to narrow): where it plays; pick one to see its notes |
 | `/loop` · `/loop 5-8` | the same, repeating until `/stop` |
 | `/stop` | stop |
+| `/name Acid Jam` | name this session (shown in `--resume`, taken by `--session`) |
 | `/mcp` | reconnect the apps in `mcp.json` and say which are connected |
 | `/view 17-32` · `/view` | zoom the song panel into bars 17-32 · show the whole song again |
 | `/ports` | look for MIDI outputs, list what plays to each, pick the default |
@@ -175,6 +184,8 @@ TypeScript run directly by Node (type stripping), written with
 | `src/tools.ts` | the agent's tools and prompt as a pi-durable extension; the song document |
 | `src/studio.ts` | `Studio` service: the Harness, the session's conversation and song as one view |
 | `src/sessions.ts` | `Sessions` service: session files and their lock |
+| `src/catalog.ts` | every session's name and summary, and finding a session by name |
+| `src/resume.ts` | the `--resume` picker |
 | `src/config.ts` | `AppConfig`: `ARK_DATA_DIR`, `ARK_MODEL`, `.env` loading |
 | `src/render.ts` | song → timed MIDI messages for a range of bars, each for its track's output |
 | `src/patternview.ts` | a pattern for people: where it's used, its notes as a grid or piano roll |
@@ -212,4 +223,4 @@ changed nothing.
 
 - No note effects (humanize, swing, echo).
 - No MIDI input (recording, MIDI learn) and no MIDI clock out to sync devices.
-- No session picker in the UI.
+- No switching sessions without restarting.

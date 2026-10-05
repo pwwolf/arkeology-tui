@@ -2,7 +2,7 @@
 node = "26"
 
 [tasks.start]
-description = "Open a new composing session (--continue reopens the last one)"
+description = "Start ark-tui: a new session, or --resume / --continue / --session <name> / --new <name>"
 run = "npm start --"
 
 [tasks.check]
