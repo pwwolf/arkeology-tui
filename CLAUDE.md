@@ -1,0 +1,61 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+ark-tui is a terminal music composer: you talk to an embedded agent, it edits a song (tracks, patterns, an arrangement of clips, CC automation), and ark-tui plays it out to MIDI devices. README.md covers the user-facing features and commands.
+
+## Commands
+
+```sh
+npm start                          # new session (needs OPENROUTER_API_KEY in env or .env)
+npm start -- --continue            # the most recently used session; --resume picks one, --new <name> starts a named one
+npm run check                      # typecheck + all tests; keep green
+npm run typecheck
+node --test test/automation.test.ts                    # one test file
+node --test --test-name-pattern='split' test/automation.test.ts
+```
+
+TypeScript runs directly on Node 26 through type stripping: no build step, import local files with their `.ts` extension, and no enums, namespaces or parameter properties.
+
+Sessions live in `~/.ark-tui/sessions/*.sqlite` (the user's real work); `~/.ark-tui/mcp.json` and `~/.ark-tui/history` sit next to them. When running the app for testing, set `ARK_DATA_DIR` to a scratch directory, and `ARK_MIDI_PORT` to a name that matches no port so nothing plays on the user's speakers or hardware.
+
+## Stack
+
+- **Pi Durable** (`@earendil-works/pi-durable`) runs the agent: conversations, tool calls and documents committed to SQLite, resumable after a crash. **pi-ai** for models (OpenRouter), **pi-tui** for the terminal UI, **pi-mcp** as the MCP client.
+- **Effect 4** for services (`Context.Service` + `Layer`), schemas, typed errors and the CLI (`effect/cli`, `@effect/platform-node`). Effect 4 renamed and moved much of 3.x: check API names against `node_modules/effect/dist/*.d.ts` rather than memory.
+
+## Architecture
+
+**Song state is a durable document, not app state.** `SongDoc` (`src/tools.ts`) is a rewindable, conversation-scoped pi-durable document. Every change goes through `applySongEdit`: copy the song, run a pure edit from `src/song.ts` / `src/automation.ts` (Effects failing with `SongError`, whose message is written for the model), validate against the `Song` schema, write it back. Agent tools are built with `songTool()`, which also stores a memo of the answer under the call's task in the same commit, so a tool replayed after a crash answers the same way without editing twice. Edits made from the UI (`/port`) use the same path.
+
+**Tool inputs are Effect Schemas.** `songTool()` turns each into JSON Schema for the model (`parametersOf`) and decodes arguments with `Schema.toCodecJson` (models send `null` for omitted fields). Providers require an object schema; Effect renders an empty `Struct` as "not null", which `parametersOf` rewrites. `test/tools.test.ts` guards this.
+
+**The agent sees the song in each user message, not in the system prompt.** `Studio.submit` attaches `songContext(song)` as a second text block. Providers without native mid-conversation system messages (OpenRouter) collapse every prompt section into the leading system prompt, so a changing song section would show the song *after* the model's own edits. Keep prompt sections static (`GUIDE`, MCP server instructions). The TUI hides that block when showing user messages (`SONG_OPEN`).
+
+**Services and wiring** (`src/main.ts`): `Studio` depends on `AppConfig`, `Sessions` (session file + lock), `Player`, `McpServers` and `Models` (a service so tests can inject pi-ai's faux provider). `Studio` (`src/studio.ts`) owns the Harness and exposes one plain `StudioView` (conversation view, song, transport, notices, current version) as a `SubscriptionRef`, plus commands. The TUI (`src/tui.ts`) only renders that view and calls those commands. Harness and Chord callbacks run outside fibers; they hand work to Effect with `Effect.runForkWith(context)`.
+
+**Sessions** (`src/sessions.ts`, `src/catalog.ts`): one SQLite file each, locked by the process that opens it. `--session` only opens existing sessions (by file name or by the name stored in `TitleDoc`); a session created and never used is deleted on quit (Studio's finalizers, ordered around the Harness close). The catalog reads other sessions while holding their lock and skips ones another ark-tui has open.
+
+**Versions** (`src/versions.ts`): undo, redo and fork are conversations of the session. `/undo` forks from the entry before the last user message (or starts a new conversation when that was the first entry); `SongDoc` has `fork: "asOf"`, so the fork starts with the song as it was there. A session-scoped `VersionsDoc` remembers the current version, names and undo links. Studio works on a switchable `current` conversation, never the root directly.
+
+**Playback**: `src/render.ts` turns the song (or one pattern) into timed MIDI events per output; `src/player-worker.ts` is the clock, on its own thread (ported from ark-web), timing against `performance.now()` and scheduling note-offs itself. Nothing on that thread may block; it rescans MIDI ports only while stopped. Every render first sends each track's program change and each automated CC's value at the start point, so playback from anywhere (and looping) is repeatable. Song edits during playback re-render and `load` without restarting.
+
+**Outputs**: each track plays to its own `port` or the song's default (`song.port`, else `ARK_MIDI_PORT`), matched by part of the port name. `outputsOf` decides which outputs the player keeps open.
+
+**Automation** (`src/automation.ts`) lives on clips (placements of a pattern), timed from the clip's start: not on patterns (reused elsewhere) and not on the song timeline (moving a clip with `moveClip` takes it along). A ramp over several clips is split between them. Values are CC 0-127; the agent's guide in `src/tools.ts` explains mapping synth parameters to CCs through a synth's MCP tools.
+
+**Other apps' MCP servers** (`src/mcp.ts`): servers in `<dataDir>/mcp.json` (Claude Code's format) become an extension `ark.mcp` with tools named `<server>__<tool>`; it is reinstalled in the registry whenever a server connects (`registry.install` with the same name replaces it, also while conversations run). Only tools marked read-only replay after a crash. `src/reasoning.ts` is a `beforeRequest` hook dropping earlier turns' encrypted reasoning, which breaks routers like `typesafe/jev-router` when OpenRouter switches providers mid-session.
+
+## Tests
+
+`node:test`, no framework. Agent behaviour is tested through a real Harness with pi-ai's faux provider (`test/agent.test.ts`; a response can be a function that receives the request, to assert what the model was sent). `test/studio.test.ts` runs the whole Studio with injected `Models` and a temp `ARK_DATA_DIR`. `test/fixtures/fake-mcp.ts` is a minimal stdio MCP server. Prefer pure functions (layout, rendering, versions, automation) with direct tests, as the existing modules do.
+
+If a test dies with `libc++abi ... Napi::Error`, the MIDI addon crashed while the process exited after some other failure; run the steps as a plain script to see the real error.
+
+## Gotchas
+
+- pi-durable document types must be `type` aliases, not interfaces (they must satisfy `JsonObject`); session-scoped documents take no `history` option.
+- `ROOT_CONVERSATION_ID` is 1.
+- `effect/cli` boolean flags are required unless given `Flag.withDefault(false)`.
+- `TuiAltScreen` registers its own input listener first and swallows all mouse sequences; raw input (e.g. horizontal wheel) has to be caught in a `ProcessTerminal` subclass (`SongTerminal`).
+- OpenRouter's router models are priced at -1 per token in pi-ai's catalog; `totalCost` leaves them out and shows `+?`.
