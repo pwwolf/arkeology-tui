@@ -51,7 +51,8 @@ export function renderSong(song: Song | SongDraft, range: Range, defaultPort: st
   for (const track of song.tracks) {
     const ch = track.channel - 1;
     const out = track.port ?? defaultPort;
-    programs.push({ beat: 0, out, data: [0xc0 | ch, track.program] });
+    // A track without a program leaves the device's sound alone.
+    if (track.program !== undefined) programs.push({ beat: 0, out, data: [0xc0 | ch, track.program] });
     /** This track's automation per CC in song time, to know each CC's value where the render starts. */
     const lanes = new Map<number, Point[]>();
     for (const clip of track.clips) {
@@ -119,7 +120,8 @@ export function renderPattern(song: Song | SongDraft, patternId: string, default
     song.tracks.find((t) => t.number === pattern.track) ?? song.tracks.find((t) => t.clips.some((c) => c.pattern === patternId));
   const ch = (track?.channel ?? 1) - 1;
   const out = track?.port ?? defaultPort;
-  const events: RenderEvent[] = [{ beat: 0, out, data: [0xc0 | ch, track?.program ?? 0] }];
+  const program = track ? track.program : 0;
+  const events: RenderEvent[] = program === undefined ? [] : [{ beat: 0, out, data: [0xc0 | ch, program] }];
   for (const n of [...pattern.notes].sort((a, b) => a.start - b.start)) {
     events.push({ beat: n.start, out, data: [0x90 | ch, n.pitch, n.velocity], duration: Math.min(n.duration, pattern.lengthBeats - n.start) });
   }

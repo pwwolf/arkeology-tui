@@ -195,3 +195,16 @@ test('"in bar 2, raise the resonance on track 2 over 4 bars", then move the clip
   assert.deepEqual((await song()).tracks[0].clips[1], { pattern: 'p1', bar: 9, bars: 4, automation: second.automation });
   await harness.close(context);
 });
+
+test('a track on a synth with its own sounds sends no program change', async () => {
+  const { harness, turn, song, results } = await open();
+  await turn('track 1 is the 303 on the Arkeology synth, slot on channel 8', [
+    ['set_track', { track: 1, program: 0, channel: 8, port: 'Arkeology', name: '303', sendProgram: false }],
+  ]);
+  assert.equal((await results())[0].text, 'Track 1 "303" sends no program change, so the device keeps its own sound, on channel 8 of the output matching "Arkeology".');
+  assert.equal((await song()).tracks[0].program, undefined);
+  await turn('send it program 5 after all', [['set_track', { track: 1, program: 5, sendProgram: true }]]);
+  assert.equal((await song()).tracks[0].program, 5);
+  assert.equal((await song()).tracks[0].name, '303');
+  await harness.close(context);
+});

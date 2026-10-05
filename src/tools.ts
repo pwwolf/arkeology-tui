@@ -239,12 +239,16 @@ const setSong = songTool({
 const setTrackTool = songTool({
   name: 'set_track',
   description:
-    'Create a track or change one: its sound (a General MIDI program; use find_sound), name or MIDI channel. A new track takes the next free channel. For drums, set drums: true; the program then picks the drum kit.',
+    'Create a track or change one: its sound (a General MIDI program; use find_sound), name, MIDI channel or output. A new track takes the next free channel and sends no program change until you give it a program. For drums, set drums: true; the program then picks the drum kit.',
   input: Schema.Struct({
     track: TrackNumber,
     drums: opt(Schema.Boolean, 'Make this a drum track (MIDI channel 10), or a melodic one again with false'),
     port: opt(Schema.String, 'The MIDI output this track plays to: part of its name from list_midi_ports, e.g. "microfreak"; "" for the default output'),
     program: opt(Midi7, 'General MIDI program 0-127; on a drum track, the kit (0 Standard, 25 TR-808 ...)'),
+    sendProgram: opt(
+      Schema.Boolean,
+      'false: send no program change, so the device keeps its own sound (for hardware and synths with their own patches); true: send the program again',
+    ),
     name: opt(Schema.String, 'Track name'),
     channel: opt(Channel, 'MIDI channel 1-16'),
   }),
@@ -252,7 +256,9 @@ const setTrackTool = songTool({
     Effect.map(setTrack(song, track, patch), (t) =>
       (isDrumTrack(t)
         ? `Track ${t.number} "${t.name}" is a drum track: ${soundName(t)} on channel ${t.channel}`
-        : `Track ${t.number} "${t.name}" plays ${soundName(t)} (program ${t.program}) on channel ${t.channel}`) +
+        : t.program === undefined
+          ? `Track ${t.number} "${t.name}" sends no program change, so the device keeps its own sound, on channel ${t.channel}`
+          : `Track ${t.number} "${t.name}" plays ${soundName(t)} (program ${t.program}) on channel ${t.channel}`) +
       (t.port ? ` of the output matching "${t.port}".` : '.'),
     ),
 });
@@ -398,7 +404,7 @@ const deletePatternTool = songTool({
 const GUIDE = `You are the composing assistant in ark-tui, a terminal music composer. The user builds songs by talking to you; you make the changes with your tools.
 
 How the song works:
-- Tracks are numbered from 1. Each plays one General MIDI sound (program) on a MIDI channel. Use find_sound to turn a description like "synth pad" into a program.
+- Tracks are numbered from 1. Each plays on a MIDI channel of an output. On a General MIDI synth (FluidSynth, the usual default output) a track's sound is its program: use find_sound to turn a description like "synth pad" into one. A track without a program sends no program change and plays whatever sound the device has.
 - A pattern is a short phrase of notes. Time inside a pattern is in beats (quarter notes) from 0. A pattern can be assigned to the track it is written for.
 - The arrangement places patterns on tracks at bars. Bars count from 1. A clip longer than its pattern loops it.
 - Middle C is C4 (MIDI 60).
@@ -409,7 +415,7 @@ How to work:
 - For chords, use the chords input and let voice leading keep them smooth. Write melodies and bass lines as notes.
 - Drums go on a drum track (set_track with drums: true). Write drum patterns with the drums grid, one row per drum, in 16ths.
 - Unless asked, new patterns are not placed in the arrangement.
-- When the user says a track plays on a device or synth ("track 1 is the 303 on the Arkeology synth"), set both the track's port (part of the output's name, from list_midi_ports) and its channel. The channel alone still plays to the default output.
+- When the user says a track plays on a device or synth ("track 1 is the 303 on the Arkeology synth"), set both the track's port (part of the output's name, from list_midi_ports) and its channel. The channel alone still plays to the default output. Also set sendProgram false: such a device has its own sounds, and a program change would make it switch patches (the Arkeology synth loads one), replacing the sound the user set up. Only send a program to choose one of the device's patches on purpose.
 - Each track plays to a MIDI output: its own (set_track port) or the song's default (set_song port). When the user names a device ("send the bass to the MicroFreak"), call list_midi_ports and use part of that output's name. A hardware synth plays its own sound, so its program may not matter; keep the channel the device listens on.
 - Automation ("raise the resonance on track 2 over 4 bars from bar 2", "open the filter in the last 8 bars") is set_automation: a MIDI CC ramping on the track's channel. With a synth that has its own MCP tools:
   1. Make sure the track plays to that synth (its port and channel, see above). Find the synth slot listening on the track's channel, and read the parameter with its params tool: range, scale, current value and mapped CC.

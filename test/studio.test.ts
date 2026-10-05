@@ -58,7 +58,7 @@ const turn = (studio: Studio['Service'], text: string, calls: [string, Record<st
     );
   });
 
-const tracks = (v: StudioView) => v.song.tracks.map((t) => `${t.number}:${t.program}`);
+const tracks = (v: StudioView) => v.song.tracks.map((t) => `${t.number}:${t.program ?? '-'}`);
 const lastUser = (v: StudioView) => {
   const m = v.conversation.entries.findLast((e) => e.kind === 'pi.user')?.model?.[0];
   return m?.role === 'user' && typeof m.content !== 'string' ? (m.content[0] as { text: string }).text : '';
@@ -72,7 +72,7 @@ test('undo, redo and fork, and the session reopens where you were', async () => 
       const view = () => SubscriptionRef.get(studio.view);
       yield* turn(studio, 'a pad on track 1', [['set_track', { track: 1, program: 89 }]]);
       yield* turn(studio, 'drums on track 2', [['set_track', { track: 2, drums: true }]]);
-      assert.deepEqual(tracks(yield* view()), ['1:89', '2:0']);
+      assert.deepEqual(tracks(yield* view()), ['1:89', '2:-']);
       assert.equal((yield* view()).version.label, 'v1');
 
       // Undo: the song and the conversation as they were before "drums on track 2".
@@ -86,14 +86,14 @@ test('undo, redo and fork, and the session reopens where you were', async () => 
       assert.deepEqual(tracks(yield* view()), []);
       yield* studio.redo;
       yield* studio.redo;
-      assert.deepEqual(tracks(yield* view()), ['1:89', '2:0']);
+      assert.deepEqual(tracks(yield* view()), ['1:89', '2:-']);
       assert.equal((yield* view()).version.label, 'v1');
       assert.equal(yield* studio.redo, 'Nothing to redo.');
 
       // A fork: a named copy; changing it leaves the original as it was.
       assert.match(yield* studio.fork('darker'), /^Now on v4 darker, a copy of v1\./);
       yield* turn(studio, 'make the pad strings', [['set_track', { track: 1, program: 48 }]]);
-      assert.deepEqual(tracks(yield* view()), ['1:48', '2:0']);
+      assert.deepEqual(tracks(yield* view()), ['1:48', '2:-']);
       assert.deepEqual(
         (yield* studio.versions).map((v) => [v.depth, v.label, v.current]),
         [
@@ -102,7 +102,7 @@ test('undo, redo and fork, and the session reopens where you were', async () => 
         ],
       );
       yield* studio.switchVersion((yield* studio.versions)[0].id);
-      assert.deepEqual(tracks(yield* view()), ['1:89', '2:0']);
+      assert.deepEqual(tracks(yield* view()), ['1:89', '2:-']);
       yield* studio.switchVersion((yield* studio.versions)[1].id);
     }),
     { kind: 'new', name: 'versions' },
@@ -113,7 +113,7 @@ test('undo, redo and fork, and the session reopens where you were', async () => 
     Effect.gen(function* () {
       const v = yield* SubscriptionRef.get(studio.view);
       assert.equal(v.version.label, 'v4 darker');
-      assert.deepEqual(tracks(v), ['1:48', '2:0']);
+      assert.deepEqual(tracks(v), ['1:48', '2:-']);
       assert.equal(lastUser(v), 'make the pad strings');
     }),
   );

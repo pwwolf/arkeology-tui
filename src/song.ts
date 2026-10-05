@@ -65,8 +65,12 @@ export const Track = Schema.Struct({
   /** Tracks are numbered from 1 and addressed by number. */
   number: Bar,
   name: Schema.String,
-  /** General MIDI program. */
-  program: Midi7,
+  /**
+   * The program change sent when playback starts: a General MIDI sound (or kit
+   * on the drum channel). Absent: none is sent, and the device keeps its own
+   * sound, as a hardware synth or one that loads patches on program change should.
+   */
+  program: Schema.optional(Midi7),
   channel: Channel,
   /** Part of the name of the MIDI output this track plays to; the studio's default output when absent. */
   port: Schema.optional(Schema.String),
@@ -315,6 +319,8 @@ export const setTrack = (
     program?: number | undefined;
     channel?: number | undefined;
     drums?: boolean | undefined;
+    /** false: send no program change, so the device keeps its own sound; true sends `program` (or 0) again. */
+    sendProgram?: boolean | undefined;
     /** A MIDI output name (or part of one); "" goes back to the default output. */
     port?: string | undefined;
   },
@@ -326,7 +332,8 @@ export const setTrack = (
     };
     let track = song.tracks.find((t) => t.number === number);
     if (!track) {
-      track = { number, name: `Track ${number}`, program: 0, channel: patch.drums ? DRUM_CHANNEL : freeChannel(), clips: [] };
+      // No program until a sound is chosen: a program change tells the device which sound to play.
+      track = { number, name: `Track ${number}`, channel: patch.drums ? DRUM_CHANNEL : freeChannel(), clips: [] };
       song.tracks.push(track);
       song.tracks.sort((a, b) => a.number - b.number);
     }
@@ -337,12 +344,15 @@ export const setTrack = (
     if (patch.drums === false && track.channel === DRUM_CHANNEL) track.channel = freeChannel();
     if (patch.channel !== undefined) track.channel = patch.channel;
     if (patch.program !== undefined) track.program = patch.program;
+    if (patch.sendProgram === false) delete track.program;
+    else if (patch.sendProgram === true && track.program === undefined) track.program = patch.program ?? 0;
     if (patch.port !== undefined) {
       if (patch.port.trim()) track.port = patch.port.trim();
       else delete track.port;
     }
     if (patch.name !== undefined) track.name = patch.name;
-    else if (automatic) track.name = track.channel === DRUM_CHANNEL ? 'Drums' : soundName(track);
+    // Without a program, there's no sound name to follow: the name stays.
+    else if (automatic && track.program !== undefined) track.name = track.channel === DRUM_CHANNEL ? 'Drums' : soundName(track);
     return track;
   });
 
@@ -444,7 +454,8 @@ export function describeSong(song: Song | SongDraft): string {
         return `${c.pattern} at bar ${c.bar}${c.bars > 1 ? `-${c.bar + c.bars - 1}` : ''}${lanes}`;
       })
       .join(', ');
-    const sound = isDrumTrack(t) ? `drums, ${soundName(t)} (program ${t.program})` : `${soundName(t)} (program ${t.program})`;
+    const program = t.program === undefined ? 'no program change' : `program ${t.program}`;
+    const sound = isDrumTrack(t) ? `drums, ${soundName(t)} (${program})` : `${soundName(t)} (${program})`;
     const port = t.port ? ` · output "${t.port}"` : '';
     lines.push(`  ${t.number}. ${t.name} · ${sound} · channel ${t.channel}${port}${clips ? ` · ${clips}` : ''}`);
   }

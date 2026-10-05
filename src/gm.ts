@@ -99,8 +99,9 @@ export function drumKitName(program: number): string {
   return GM_DRUM_KITS[program] ?? `Drum kit ${program}`;
 }
 
-/** The sound a track plays: a kit on the drum channel, otherwise a program. */
-export function soundName(track: { readonly program: number; readonly channel: number }): string {
+/** The sound a track plays: a kit on the drum channel, otherwise a program; without one, the device's own. */
+export function soundName(track: { readonly program?: number | undefined; readonly channel: number }): string {
+  if (track.program === undefined) return 'own sound';
   return track.channel === DRUM_CHANNEL ? drumKitName(track.program) : gmProgramName(track.program);
 }
 

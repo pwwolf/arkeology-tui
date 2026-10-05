@@ -87,3 +87,12 @@ test("a clip's automation plays as CC messages, and every CC starts at its value
   const later = renderSong(s, { fromBar: 3 }, 'synth');
   assert.deepEqual(later.events.filter((e) => (e.data[0] & 0xf0) === 0xb0), [{ beat: 0, out: 'synth', data: [0xb1, 21, 64] }]);
 });
+
+test('a track without a program sends no program change, so the device keeps its sound', () => {
+  const s = song();
+  delete s.tracks[0].program;
+  for (const r of [renderSong(s, { fromBar: 1 }, 'synth'), renderPattern(s, 'p1', 'synth')]) {
+    assert.equal(r.events.filter((e) => (e.data[0] & 0xf0) === 0xc0).length, 0);
+    assert.ok(r.events.some((e) => (e.data[0] & 0xf0) === 0x90));
+  }
+});

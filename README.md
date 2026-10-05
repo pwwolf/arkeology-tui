@@ -102,8 +102,10 @@ You can also ask: "play it from bar 5", "loop bars 1-4", "stop", "what MIDI
 devices are there?", "send the bass to the MicroFreak". Edits made while it
 plays are heard on the next pass.
 
-Each track sends its General MIDI program and notes on its own channel, to its
-own MIDI output or the song's default one. Outputs are matched by part of their
+Each track sends its notes on its own channel, to its own MIDI output or the
+song's default one. A track sends a program change only when a sound was chosen
+for it (a General MIDI sound on FluidSynth, say); a track on a synth with its own
+sounds sends none, so playing never switches the synth's patches. Outputs are matched by part of their
 name, saved with the song, and reconnected when a device is plugged back in;
 while stopped, ark-tui looks for new devices every two seconds. A new song's
 default output is the first whose name contains `FluidSynth` (`ARK_MIDI_PORT`
