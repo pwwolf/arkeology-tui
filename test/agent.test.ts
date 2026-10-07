@@ -208,3 +208,25 @@ test('a track on a synth with its own sounds sends no program change', async () 
   assert.equal((await song()).tracks[0].name, '303');
   await harness.close(context);
 });
+
+test('"strum C G Am F" with the guitar input', async () => {
+  const { harness, turn, song, results } = await open();
+  await turn('strum C G Am F, a bar each, folk', [
+    [
+      'create_pattern',
+      {
+        name: 'strum',
+        lengthBeats: 16,
+        guitar: { chords: ['C', 'G', 'Am', 'F'].map((symbol) => ({ symbol, beats: 4 })), pattern: 'folk', strength: 'medium' },
+      },
+    ],
+  ]);
+  const [r] = await results();
+  assert.equal(r.error, false, r.text);
+  assert.match(r.text, /^Created p1 "strum" · 16 beats · \d+ notes\. Strummed C x32010, G 320003, Am x02210, F 133211, folk \(D\.DU\.UDU\), medium\.$/);
+  const notes = (await song()).patterns[0].notes;
+  // Six strokes a bar, downstrokes on 5 or 6 strings, upstrokes on 4.
+  assert.ok(notes.length > 4 * 6 * 4 && notes.length < 4 * 6 * 6, String(notes.length));
+  assert.ok(notes.every((n) => n.start < 16 && n.duration > 0));
+  await harness.close(context);
+});

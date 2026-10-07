@@ -17,6 +17,7 @@ import type { ConversationId, TaskId, ToolExecutionApi } from '@earendil-works/p
 import { Effect, Result, Schema } from 'effect';
 import { clearAutomation, describeAutomation, moveClip, setAutomation } from './automation.ts';
 import { DRUM_NAMES, GM_DRUM_KITS, findSounds, soundName } from './gm.ts';
+import { STRUM_PATTERNS, strum } from './guitar.ts';
 import {
   Bar,
   Beats,
@@ -38,6 +39,7 @@ import {
   setTrack,
   validateSong,
   writeNotes,
+  type NotesInput,
   type SongDraft,
   type SongError,
 } from './song.ts';
@@ -168,7 +170,35 @@ const DrumRowIn = Schema.Struct({
   steps: describe(Schema.String, 'One character per step from beat 0: x hit, X accent, o ghost, . rest; | and spaces are ignored. "x...x...x...x..." is four on the floor in 16ths'),
 });
 
+const GuitarIn = Schema.Struct({
+  chords: describe(Schema.Array(ChordIn), 'The chords to strum, end to end from beat 0'),
+  pattern: opt(
+    Schema.String,
+    `A strum pattern: ${Object.entries(STRUM_PATTERNS).map(([name, p]) => `${name} (${p.steps}: ${p.about})`).join('; ')}. Or your own steps, one per step: D down, U up, d/u short choked strokes, x muted ghost strum, . rest. Default folk`,
+  ),
+  stepBeats: opt(Length, 'Beats per step of your own steps (default 0.5, 8ths; 0.25 for 16ths)'),
+  strength: opt(Schema.Literals(['soft', 'medium', 'hard']), 'How hard: soft strums sweep slower and quieter, hard ones fast and loud (default medium)'),
+  capo: opt(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 9 })), 'Capo fret: chords keep their names and sound where written; shapes are chosen above the capo'),
+  upStrings: opt(Schema.Int.check(Schema.isBetween({ minimum: 2, maximum: 6 })), 'How many top strings an upstroke catches (default 4)'),
+  humanize: opt(Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 2 })), '0 machine-tight, 1 a player (default), 2 loose'),
+});
+
+/** Notes from the notes inputs, plus a strummed guitar part; `strummed` names its shapes. */
+const notesFrom = (song: SongDraft, input: NotesInput & { guitar?: typeof GuitarIn.Type | undefined }) =>
+  Effect.gen(function* () {
+    const notes = yield* buildNotes(input);
+    if (!input.guitar) return { notes, strummed: undefined };
+    const guitar = yield* strum(input.guitar, song.bpm);
+    const named = input.guitar.pattern && STRUM_PATTERNS[input.guitar.pattern] ? `${input.guitar.pattern} (${STRUM_PATTERNS[input.guitar.pattern].steps})` : input.guitar.pattern ?? 'folk (D.DU.UDU)';
+    const strummed = `Strummed ${guitar.shapes.join(', ')}${input.guitar.capo ? ` with a capo at ${input.guitar.capo}` : ''}, ${named}, ${input.guitar.strength ?? 'medium'}.`;
+    return { notes: [...notes, ...guitar.notes].sort((a, b) => a.start - b.start || a.pitch - b.pitch), strummed };
+  });
+
 const NotesFields = {
+  guitar: opt(
+    GuitarIn,
+    'A strummed acoustic guitar part: real chord shapes, each strum a sweep across the strings with accents, ghost strums and ringing strings. Use this, not chords, for guitar.',
+  ),
   drums: opt(Schema.Array(DrumRowIn), 'Drum grid, one row per drum; for drum tracks'),
   stepBeats: opt(Length, 'Length of a drum grid step in beats (default 0.25, a 16th note)'),
   notes: opt(Schema.Array(NoteIn), 'Notes to write'),
@@ -275,9 +305,12 @@ const createPatternTool = songTool({
   }),
   run: (song, input) =>
     Effect.gen(function* () {
-      const notes = yield* buildNotes(input);
+      const { notes, strummed } = yield* notesFrom(song, input);
       const pattern = yield* createPattern(song, { name: input.name, lengthBeats: input.lengthBeats, notes, track: input.track });
-      return `Created ${describePattern(pattern, isDrumPattern(song, pattern))}`;
+      // A strum is every string of every stroke: name its shapes instead of listing hundreds of notes.
+      return strummed
+        ? `Created ${pattern.id} "${pattern.name}" · ${pattern.lengthBeats} beats · ${pattern.notes.length} notes. ${strummed}`
+        : `Created ${describePattern(pattern, isDrumPattern(song, pattern))}`;
     }),
 });
 
@@ -291,9 +324,11 @@ const writeNotesTool = songTool({
   }),
   run: (song, input) =>
     Effect.gen(function* () {
-      const notes = yield* buildNotes(input);
+      const { notes, strummed } = yield* notesFrom(song, input);
       const pattern = yield* writeNotes(song, input.pattern, notes, input.mode);
-      return `Updated ${describePattern(pattern, isDrumPattern(song, pattern))}`;
+      return strummed
+        ? `Updated ${pattern.id} "${pattern.name}" · ${pattern.lengthBeats} beats · ${pattern.notes.length} notes. ${strummed}`
+        : `Updated ${describePattern(pattern, isDrumPattern(song, pattern))}`;
     }),
 });
 
@@ -413,6 +448,7 @@ How to work:
 - Each user message ends with a <song> block: the song as it was when the user sent it. Your tool results since then say what changed; call get_song if you need the whole song again.
 - "That pattern", "it" and the like refer to what you or the user made or mentioned most recently.
 - For chords, use the chords input and let voice leading keep them smooth. Write melodies and bass lines as notes.
+- For a strummed guitar ("strum C G Am F"), use the guitar input: it picks real guitar shapes and plays each strum like a hand would. Choose the pattern and strength for the style; a capo when the user asks for one, or for bright open shapes in a hard key.
 - Drums go on a drum track (set_track with drums: true). Write drum patterns with the drums grid, one row per drum, in 16ths.
 - Unless asked, new patterns are not placed in the arrangement.
 - When the user says a track plays on a device or synth ("track 1 is the 303 on the Arkeology synth"), set both the track's port (part of the output's name, from list_midi_ports) and its channel. The channel alone still plays to the default output. Also set sendProgram false: such a device has its own sounds, and a program change would make it switch patches (the Arkeology synth loads one), replacing the sound the user set up. Only send a program to choose one of the device's patches on purpose.

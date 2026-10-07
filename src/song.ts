@@ -161,11 +161,17 @@ const QUALITIES: ReadonlyArray<readonly [string, readonly number[]]> = [
   ['m9', [0, 3, 7, 10, 14]],
 ];
 
-/**
- * A chord symbol → MIDI pitches with the root in `octave`: "C", "Am", "G7",
- * "Fmaj7", "Dsus4", or "C/E" (the slash bass goes below the chord).
- */
-export const chordPitches = (symbol: string, octave = 4): Effect.Effect<number[], SongError> =>
+export interface ParsedChord {
+  /** Pitch class of the root, 0 = C. */
+  readonly root: number;
+  /** Semitones above the root, as in QUALITIES. */
+  readonly intervals: readonly number[];
+  /** Pitch class of a slash bass ("C/E"), if any. */
+  readonly bass?: number | undefined;
+}
+
+/** A chord symbol's root, intervals and slash bass: "C", "Am", "G7", "Fmaj7", "Dsus4", "C/E". */
+export const parseChord = (symbol: string): Effect.Effect<ParsedChord, SongError> =>
   Effect.gen(function* () {
     const [body, bass] = symbol.trim().split('/');
     const m = /^([A-G])([#b]?)(.*)$/.exec(body);
@@ -175,10 +181,22 @@ export const chordPitches = (symbol: string, octave = 4): Effect.Effect<number[]
     if (!intervals) {
       return yield* fail(`unknown chord quality "${m[3]}" in ${symbol}; known: ${QUALITIES.map(([q]) => q || 'major').join(', ')}`);
     }
-    const root = yield* parsePitch(`${m[1]}${m[2]}${octave}`);
-    const pitches = intervals.map((i) => root + i);
-    if (bass) {
-      let b = yield* parsePitch(`${bass}${octave}`);
+    const root = (yield* parsePitch(`${m[1]}${m[2]}4`)) % 12;
+    const bassClass = bass ? (yield* parsePitch(`${bass}4`)) % 12 : undefined;
+    return { root, intervals, ...(bassClass === undefined ? {} : { bass: bassClass }) };
+  });
+
+/**
+ * A chord symbol → MIDI pitches with the root in `octave`: "C", "Am", "G7",
+ * "Fmaj7", "Dsus4", or "C/E" (the slash bass goes below the chord).
+ */
+export const chordPitches = (symbol: string, octave = 4): Effect.Effect<number[], SongError> =>
+  Effect.gen(function* () {
+    const chord = yield* parseChord(symbol);
+    const root = (octave + 1) * 12 + chord.root;
+    const pitches = chord.intervals.map((i) => root + i);
+    if (chord.bass !== undefined) {
+      let b = (octave + 1) * 12 + chord.bass;
       while (b >= root) b -= 12;
       pitches.unshift(b);
     }

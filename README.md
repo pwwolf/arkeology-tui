@@ -47,6 +47,25 @@ turn), <kbd>esc</kbd> stops the agent, `/model sonnet` picks a model,
 <kbd>ctrl+c</kbd> quits. Your work is saved as you go; `--continue` brings it
 back.
 
+## Strummed guitar
+
+Ask for a strum and the agent writes a guitar part the way a player would:
+"strum C G Am F, a bar each, folk style on track 3". It picks real chord shapes
+(C is `x32010`, F `133211`, barres for the rest, near the previous chord, or
+above a capo), plays each strum as a sweep across the strings (downstrokes low
+to high, upstrokes catching the top strings), accents the beat, keeps strings
+ringing until they're struck again or the chord changes, and varies timing and
+velocity a little, the same way every time.
+
+Patterns are named (`folk` D.DU.UDU, `folk-ghost`, `driving`, `ballad`, `pop`,
+`reggae`, `waltz`, `sixteenths`) or written out: `D` down, `U` up, `d`/`u` short
+choked strokes, `x` a muted ghost strum, `.` a rest. Strength (soft, medium,
+hard) sets how fast and loud the strums are.
+
+It works with any guitar sound: a General MIDI guitar on FluidSynth (program 25
+steel, 24 nylon), or the Arkeology Synth's plucked String model, where velocity
+also sets brightness.
+
 ## Automation
 
 Ask for parameter changes over time: "in measure 2, raise the resonance on
@@ -191,6 +210,7 @@ TypeScript run directly by Node (type stripping), written with
 | `src/config.ts` | `AppConfig`: `ARK_DATA_DIR`, `ARK_MODEL`, `.env` loading |
 | `src/render.ts` | song → timed MIDI messages for a range of bars, each for its track's output |
 | `src/patternview.ts` | a pattern for people: where it's used, its notes as a grid or piano roll |
+| `src/guitar.ts` | guitar chord shapes and strumming |
 | `src/automation.ts` | automation: CC ramps on clips, split across clips, moving with them |
 | `src/metronome.ts` | the metronome shown while playing |
 | `src/ports.ts` | which MIDI outputs exist and which tracks play to each |

@@ -62,7 +62,8 @@ export function roll(pattern: AnyPattern, drums: boolean, width: number, beatsIn
     const cells = Array.from({ length: steps }, () => '·');
     for (const n of pattern.notes) {
       if (n.pitch !== pitch) continue;
-      const first = Math.floor(n.start / stepBeats + 1e-9);
+      // To the nearest step: a strum landing a few milliseconds early belongs to its beat.
+      const first = Math.min(steps - 1, Math.round(n.start / stepBeats));
       const last = Math.min(steps - 1, Math.max(first, Math.ceil((n.start + n.duration) / stepBeats - 1e-9) - 1));
       // Drums are hits; other notes show how long they hold.
       if (!drums) for (let i = first + 1; i <= last; i++) if (cells[i] === '·') cells[i] = '─';
