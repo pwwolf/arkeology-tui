@@ -24,7 +24,7 @@ import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite
 import { Context, Effect, Layer, Stream, SubscriptionRef } from 'effect';
 import { AppConfig, type ModelRef } from './config.ts';
 import { type SessionError, Sessions, type Which } from './sessions.ts';
-import { beatsPerBar, emptySong, findTrack, setTrack, type SongDraft } from './song.ts';
+import { beatsPerBar, emptySong, findTrack, type Note, setTrack, type SongDraft, writeNotes } from './song.ts';
 import { Models } from './models.ts';
 import { applySongEdit, makeComposer, SONG_OPEN, SongDoc, songContext } from './tools.ts';
 import { initialVersions, undoPoint, type VersionItem, versionLabel, VersionsDoc, type VersionsState, versionTree } from './versions.ts';
@@ -100,6 +100,8 @@ export interface StudioApi {
   readonly setModel: (model: ModelRef) => Effect.Effect<void>;
   /** Play bars to the MIDI output; the answer says what is playing, or why nothing is. */
   readonly play: (range: PlayRange) => Effect.Effect<string>;
+  /** Replace a pattern's notes: the pattern editor's edits, saved like any other. */
+  readonly setPatternNotes: (id: string, notes: readonly Note[]) => Effect.Effect<void>;
   /** Loop one pattern on its own, on its track's sound: by id ("p3") or name. */
   readonly playPattern: (ref: string) => Effect.Effect<string>;
   readonly stop: Effect.Effect<string>;
@@ -410,16 +412,21 @@ const make = (which: Which) =>
       return describePorts(song, defaultPort(song), state);
     });
 
+    /** Patterns edited by hand since the last message, for the agent to hear about. */
+    const handEdited = new Set<string>();
+
     const api: StudioApi = {
       view,
       changes: SubscriptionRef.changes(view),
       submit: (text, whenBusy) =>
         // An app started since the last message brings its tools to this one.
-        Effect.flatMap(Effect.andThen(mcp.ensure, SubscriptionRef.get(view)), ({ song }) =>
-          Effect.tryPromise(() =>
-            current.submit({ type: 'input', content: [{ type: 'text', text }, { type: 'text', text: songContext(song) }], whenBusy }, context),
-          ),
-        ).pipe(
+        Effect.flatMap(Effect.andThen(mcp.ensure, SubscriptionRef.get(view)), ({ song }) => {
+          const edited = [...handEdited];
+          handEdited.clear();
+          return Effect.tryPromise(() =>
+            current.submit({ type: 'input', content: [{ type: 'text', text }, { type: 'text', text: songContext(song, edited) }], whenBusy }, context),
+          );
+        }).pipe(
           // Waiting for the answer must not hold up the next keystroke.
           Effect.flatMap((submission) => Effect.forkDetach(watch(submission))),
           Effect.asVoid,
@@ -432,6 +439,20 @@ const make = (which: Which) =>
           Effect.catch(fail),
         ),
       play: (range) => play(range).pipe(Effect.tap((text) => notice('info', text))),
+      setPatternNotes: (id, notes) =>
+        Effect.tryPromise(() =>
+          current.commit(
+            (tx) =>
+              applySongEdit(tx, current.id, (song) =>
+                Effect.as(writeNotes(song, id, notes.map((n) => ({ ...n })), 'replace'), ''),
+              ),
+            context,
+          ),
+        ).pipe(
+          Effect.tap(() => Effect.sync(() => handEdited.add(id))),
+          Effect.asVoid,
+          Effect.catch(fail),
+        ),
       playPattern: (ref) => playPattern(ref).pipe(Effect.tap((text) => notice('info', text))),
       stop: player.stop.pipe(Effect.as('Stopped.')),
       notify: notice,

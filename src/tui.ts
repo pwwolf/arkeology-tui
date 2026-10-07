@@ -37,8 +37,26 @@ import { Deferred, Effect, Stream, SubscriptionRef } from 'effect';
 import { soundName } from './gm.ts';
 import { barWindow, clipLabel, columnOf, layout, ruler, runs } from './arrangement.ts';
 import { metronome } from './metronome.ts';
+import {
+  type Cursor,
+  drumRows,
+  type Edit,
+  type Grid,
+  grid,
+  melodicRows,
+  move,
+  nextRow,
+  noteAt,
+  remove,
+  resize,
+  revoice,
+  scrollTo,
+  stepOf,
+  toggle,
+} from './editor.ts';
+import { drumName } from './gm.ts';
 import { patternSummary, roll } from './patternview.ts';
-import { beatsPerBar, isDrumPattern, type SongDraft, songBars } from './song.ts';
+import { beatsPerBar, isDrumPattern, type Note, pitchName, type SongDraft, songBars } from './song.ts';
 import { AppConfig } from './config.ts';
 import { PromptHistory } from './history.ts';
 import { portUsers } from './ports.ts';
@@ -448,6 +466,7 @@ export class FilterList extends Container implements Focusable {
 }
 
 interface PatternKeys {
+  edit(id: string): void;
   play(id: string): void;
   stop(): void;
   /** Show the pattern `by` places before or after `id`. */
@@ -477,6 +496,7 @@ class PatternPanel implements Component, Focusable {
       const looping = view?.transport.playing && view.transport.pattern === this.id;
       return looping ? this.#keys.stop() : this.#keys.play(this.id);
     }
+    if (data === 'e') return this.#keys.edit(this.id);
     if (matchesKey(data, 'up')) return this.#keys.step(this.id, -1);
     if (matchesKey(data, 'down')) return this.#keys.step(this.id, 1);
   }
@@ -499,7 +519,236 @@ class PatternPanel implements Component, Focusable {
       const cells = [...row].map((c) => (c === '·' || c === '|' ? gray(c) : c === '─' ? cyan(c) : green(c))).join('');
       lines.push(` ${gray(r.labels[i].padEnd(labelWidth))}${cells}`);
     });
-    lines.push(gray(`enter ${looping ? 'stops' : 'plays it on its own'} · ↑↓ other patterns · esc closes`));
+    lines.push(gray(`enter ${looping ? 'stops' : 'plays it on its own'} · e edits · ↑↓ other patterns · esc closes`));
+    return lines.map((l) => truncateToWidth(l, width));
+  }
+
+  invalidate(): void {}
+}
+
+// ---------------------------------------------------------------- the pattern editor
+
+interface EditorActions {
+  save(id: string, notes: readonly Note[]): void;
+  play(id: string): void;
+  stop(): void;
+  close(): void;
+}
+
+const GRIDS = [1, 0.5, 0.25, 0.125];
+const GRID_NAMES: Record<number, string> = { 1: 'beats', 0.5: '8ths', 0.25: '16ths', 0.125: '32nds' };
+
+/** A pattern's notes on a grid, edited from the keyboard (or by clicking a cell). */
+class PatternEditor implements Component, Focusable {
+  focused = false;
+  readonly id: string;
+  /** The terminal's height: the editor takes up to half of it. */
+  terminalRows: () => number = () => 40;
+  readonly #view: () => StudioView | undefined;
+  readonly #actions: EditorActions;
+  #cursor: Cursor;
+  #stepBeats = 0.25;
+  /** Length in steps and velocity for new notes. */
+  #newLength = 1;
+  #newVelocity = 90;
+  #firstStep = 0;
+  #firstRow = 0;
+  #undo: Note[][] = [];
+  #redo: Note[][] = [];
+  #status = '';
+  /** Where the grid was drawn, to turn a click into a cell. */
+  #layout = { top: 0, left: 0, rows: [] as number[] };
+
+  constructor(id: string, view: () => StudioView | undefined, actions: EditorActions) {
+    this.id = id;
+    this.#view = view;
+    this.#actions = actions;
+    const pattern = this.#pattern();
+    const first = pattern?.notes[0];
+    this.#cursor = { step: 0, pitch: first?.pitch ?? (pattern && this.#drums() ? 36 : 60) };
+  }
+
+  #pattern() {
+    return this.#view()?.song.patterns.find((p) => p.id === this.id);
+  }
+
+  #drums(): boolean {
+    const view = this.#view();
+    const pattern = this.#pattern();
+    return !!view && !!pattern && isDrumPattern(view.song, pattern);
+  }
+
+  #grid(): Grid {
+    return grid(this.#pattern()?.lengthBeats ?? 4, this.#stepBeats);
+  }
+
+  #rows(notes: readonly Note[]): number[] {
+    return this.#drums() ? drumRows(notes) : melodicRows(notes, this.#cursor.pitch);
+  }
+
+  /** Apply an edit: save it, remember what was there for undo. */
+  #apply(edit: Edit) {
+    const pattern = this.#pattern();
+    if (!pattern) return;
+    const changed = JSON.stringify(edit.notes) !== JSON.stringify(pattern.notes);
+    this.#cursor = edit.cursor;
+    this.#status = edit.did;
+    if (!changed) return;
+    this.#undo.push(pattern.notes.map((n) => ({ ...n })));
+    this.#redo = [];
+    this.#actions.save(this.id, edit.notes);
+  }
+
+  #history(from: Note[][], to: Note[][], what: string) {
+    const pattern = this.#pattern();
+    const notes = from.pop();
+    if (!pattern || !notes) {
+      this.#status = `nothing to ${what}`;
+      return;
+    }
+    to.push(pattern.notes.map((n) => ({ ...n })));
+    this.#status = `${what}ne`;
+    this.#actions.save(this.id, notes);
+  }
+
+  handleInput(data: string): void {
+    const pattern = this.#pattern();
+    if (matchesKey(data, 'escape')) return this.#actions.close();
+    if (!pattern) return;
+    const notes = pattern.notes as Note[];
+    const g = this.#grid();
+    const drums = this.#drums();
+    const rows = this.#rows(notes);
+    const c = this.#cursor;
+    const go = (step: number, pitch: number) => {
+      this.#cursor = { step: Math.max(0, Math.min(g.steps - 1, step)), pitch };
+      this.#status = '';
+    };
+    if (matchesKey(data, 'shift+left')) return this.#apply(move(notes, c, g, -1, 0, drums));
+    if (matchesKey(data, 'shift+right')) return this.#apply(move(notes, c, g, 1, 0, drums));
+    if (matchesKey(data, 'shift+up')) return this.#apply(move(notes, c, g, 0, 1, drums));
+    if (matchesKey(data, 'shift+down')) return this.#apply(move(notes, c, g, 0, -1, drums));
+    if (matchesKey(data, 'left')) return go(c.step - 1, c.pitch);
+    if (matchesKey(data, 'right')) return go(c.step + 1, c.pitch);
+    if (matchesKey(data, 'up')) return go(c.step, nextRow(rows, c.pitch, 1));
+    if (matchesKey(data, 'down')) return go(c.step, nextRow(rows, c.pitch, -1));
+    if (matchesKey(data, 'pageUp')) return go(c.step, drums ? nextRow(rows, c.pitch, 5) : Math.min(127, c.pitch + 12));
+    if (matchesKey(data, 'pageDown')) return go(c.step, drums ? nextRow(rows, c.pitch, -5) : Math.max(0, c.pitch - 12));
+    if (matchesKey(data, 'home')) return go(0, c.pitch);
+    if (matchesKey(data, 'end')) return go(g.steps - 1, c.pitch);
+    if (matchesKey(data, 'enter')) return this.#apply(toggle(notes, c, g, this.#newLength, this.#newVelocity, drums));
+    if (matchesKey(data, 'backspace') || matchesKey(data, 'delete')) return this.#apply(remove(notes, c, g, drums));
+    if (data === '[' || data === ']') {
+      const by = data === ']' ? 1 : -1;
+      if (noteAt(notes, c, g)) return this.#apply(resize(notes, c, g, by));
+      this.#newLength = Math.max(1, this.#newLength + by);
+      this.#status = `new notes ${this.#newLength} step${this.#newLength > 1 ? 's' : ''}`;
+      return;
+    }
+    if (data === '-' || data === '=' || data === '+') {
+      const by = data === '-' ? -10 : 10;
+      if (noteAt(notes, c, g)) return this.#apply(revoice(notes, c, g, by));
+      this.#newVelocity = Math.max(1, Math.min(127, this.#newVelocity + by));
+      this.#status = `new notes velocity ${this.#newVelocity}`;
+      return;
+    }
+    if (data === ',' || data === '.') {
+      const i = GRIDS.indexOf(this.#stepBeats) + (data === '.' ? 1 : -1);
+      const next = GRIDS[Math.max(0, Math.min(GRIDS.length - 1, i))];
+      // Keep the cursor at the same moment on the new grid.
+      this.#cursor = { ...c, step: Math.floor((c.step * this.#stepBeats) / next) };
+      this.#stepBeats = next;
+      this.#status = `grid: ${GRID_NAMES[next]}`;
+      return;
+    }
+    if (data === ' ') {
+      const t = this.#view()?.transport;
+      return t?.playing && t.pattern === this.id ? this.#actions.stop() : this.#actions.play(this.id);
+    }
+    if (data === 'u') return this.#history(this.#undo, this.#redo, 'undo');
+    if (data === 'U') return this.#history(this.#redo, this.#undo, 'redo');
+  }
+
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    const { top, left, rows } = this.#layout;
+    if (event.type === 'wheel' && event.wheelDelta) {
+      this.#cursor = { ...this.#cursor, pitch: nextRow(this.#rows((this.#pattern()?.notes ?? []) as Note[]), this.#cursor.pitch, -Math.sign(event.wheelDelta) * 2) };
+      return { handled: true };
+    }
+    if (event.type !== 'press' || event.button !== 'left') return undefined;
+    const row = event.y - top;
+    const step = event.x - left + this.#firstStep;
+    if (row < 0 || row >= rows.length || step < 0 || step >= this.#grid().steps) return { handled: true };
+    this.#cursor = { step, pitch: rows[row] };
+    this.handleInput('\r');
+    return { handled: true };
+  }
+
+  render(width: number): string[] {
+    const view = this.#view();
+    const pattern = this.#pattern();
+    if (!view || !pattern) return [gray(`${this.id} is gone. esc closes.`)];
+    const notes = pattern.notes as Note[];
+    const g = this.#grid();
+    const drums = this.#drums();
+    const allRows = this.#rows(notes);
+    const labels = allRows.map((p) => (drums ? drumName(p) : pitchName(p)));
+    const labelWidth = Math.max(4, ...labels.map((l) => l.length)) + 1;
+    const cols = Math.max(4, width - labelWidth - 2);
+    const height = Math.max(4, Math.floor(this.terminalRows() * 0.5) - 5);
+    const cursorRow = Math.max(0, allRows.indexOf(this.#cursor.pitch));
+    this.#firstRow = scrollTo(this.#firstRow, height, cursorRow, allRows.length);
+    this.#firstStep = scrollTo(this.#firstStep, cols, this.#cursor.step, g.steps);
+    const rows = allRows.slice(this.#firstRow, this.#firstRow + height);
+    const steps = Math.min(cols, g.steps - this.#firstStep);
+    const perBeat = Math.max(1, Math.round(1 / g.stepBeats));
+    const perBar = perBeat * (view.song.timeSignature.beats * 4) / view.song.timeSignature.unit;
+
+    // Where each note sounds, per row: its start step and the steps it holds through.
+    const cell = new Map<string, { start: boolean; velocity: number }>();
+    for (const n of notes) {
+      const first = stepOf(n, g);
+      const last = Math.max(first, Math.ceil((n.start + n.duration) / g.stepBeats - 1e-9) - 1);
+      for (let st = first; st <= Math.min(g.steps - 1, last); st++) {
+        const key = `${n.pitch}:${st}`;
+        if (st === first || !cell.has(key)) cell.set(key, { start: st === first, velocity: n.velocity });
+      }
+    }
+    const t = view.transport;
+    const looping = t.playing && t.pattern === this.id;
+    const playStep = looping ? Math.floor((t.beat % pattern.lengthBeats) / g.stepBeats) : -1;
+
+    const lines = [gray('─'.repeat(width))];
+    const title = `${bold(`editing ${pattern.id} ${pattern.name}`)} ${gray(`· ${GRID_NAMES[this.#stepBeats]} · new notes ${this.#newLength} step${this.#newLength > 1 ? 's' : ''}, velocity ${this.#newVelocity}${looping ? ' · looping' : ''}`)}`;
+    lines.push(`${title}${this.#status ? `  ${yellow(this.#status)}` : ''}`);
+    // A ruler: bar numbers at bar starts, and the playhead while looping.
+    const ruler = Array.from({ length: steps }, () => ' ');
+    for (let i = 0; i < steps; i++) {
+      const st = this.#firstStep + i;
+      if (st % perBar === 0) [...String(st / perBar + 1)].forEach((ch, k) => i + k < steps && (ruler[i + k] = ch));
+    }
+    const rulerText = ruler.map((ch, i) => (this.#firstStep + i === playStep ? green('▼') : gray(ch))).join('');
+    lines.push(`${' '.repeat(labelWidth + 1)}${rulerText}`);
+    this.#layout = { top: lines.length, left: labelWidth + 1, rows };
+    for (const pitch of rows) {
+      const isCursorRow = pitch === this.#cursor.pitch;
+      const label = (drums ? drumName(pitch) : pitchName(pitch)).padEnd(labelWidth);
+      const cells = Array.from({ length: steps }, (_, i) => {
+        const st = this.#firstStep + i;
+        const here = cell.get(`${pitch}:${st}`);
+        let ch: string;
+        if (here) {
+          const glyph = here.start ? '█' : '─';
+          const shade = here.velocity >= 110 ? (x: string) => bold(cyan(x)) : here.velocity < 60 ? (x: string) => dim(cyan(x)) : cyan;
+          ch = here.start ? shade(glyph) : shade(glyph);
+        } else ch = gray(st % perBar === 0 ? '|' : st % perBeat === 0 ? ':' : '·');
+        if (st === this.#cursor.step && isCursorRow) ch = `\x1b[7m${ch}\x1b[27m`;
+        else if (st === playStep && !here) ch = green('·');
+        return ch;
+      }).join('');
+      lines.push(`${isCursorRow ? yellow(label) : gray(label)} ${cells}`);
+    }
+    lines.push(gray('arrows move · enter add/remove · shift+arrows move note · [ ] length · - + velocity · , . grid · space loop · u/U undo/redo · esc'));
     return lines.map((l) => truncateToWidth(l, width));
   }
 
@@ -524,6 +773,7 @@ interface Handlers {
   versions(): void;
   patterns(filter: string): void;
   rename(title: string): void;
+  edit(ref: string): void;
   playPattern(ref: string): void;
   error(text: string): void;
   exit(): void;
@@ -575,6 +825,7 @@ class ComposerTui {
       if (command === '/play' && arg && !/^\d/.test(arg)) return handlers.playPattern(arg);
       if (command === '/patterns') return handlers.patterns(arg);
       if (command === '/name') return handlers.rename(arg);
+      if (command === '/edit') return handlers.edit(arg);
       if (command === '/play' || command === '/loop') {
         const range = parseRange(arg, command === '/loop');
         return typeof range === 'string' ? handlers.error(range) : handlers.play(range);
@@ -689,6 +940,7 @@ class ComposerTui {
       { name: 'fork', description: 'Try something in a copy of this version', argumentHint: '[name]' },
       { name: 'versions', description: 'See every version and switch between them' },
       { name: 'mcp', description: "Reconnect the apps in mcp.json (e.g. a synth) whose tools the agent uses" },
+      { name: 'edit', description: 'Edit a pattern by hand on a grid, looping while you edit', argumentHint: '[p3]' },
       { name: 'name', description: 'Name this session, for --resume and --session', argumentHint: '<name>' },
       { name: 'quit', description: 'Quit; your session is saved' },
     ];
@@ -859,10 +1111,34 @@ export const runTui = Effect.gen(function* () {
     return studio.setPort(m[2] === 'default' ? '' : m[2], track);
   };
 
+  // The editor: loops the pattern while open (unless something else was already looping it), stops it on close.
+  const editPattern = (id: string) => {
+    let back = () => {};
+    const before = tui.latest?.transport;
+    const startedLoop = !(before?.playing && before.pattern === id);
+    const editor = new PatternEditor(id, () => tui.latest, {
+      save: (p, notes) => run(studio.setPatternNotes(p, notes)),
+      play: (p) => run(studio.playPattern(p)),
+      stop: () => run(studio.stop),
+      close: () => {
+        const t = tui.latest?.transport;
+        if (startedLoop && t?.playing && t.pattern === id) run(studio.stop);
+        back();
+      },
+    });
+    editor.terminalRows = () => tui.ui.terminal.rows;
+    back = tui.mount(editor);
+    if (startedLoop) run(studio.playPattern(id));
+  };
+
   // Every pattern, narrowed by typing; picking one shows its notes.
   const showPattern = (id: string) => {
     let back = () => {};
     const panel: PatternPanel = new PatternPanel(id, () => tui.latest, {
+      edit: (p) => {
+        back();
+        editPattern(p);
+      },
       play: (p) => run(studio.playPattern(p)),
       stop: () => run(studio.stop),
       step: (p, by) => {
@@ -892,6 +1168,30 @@ export const runTui = Effect.gen(function* () {
           (id) => {
             back();
             showPattern(id);
+          },
+          () => back(),
+        );
+        back = tui.mount(list);
+      });
+    });
+
+  // "/edit p3", "/edit bass", or "/edit" alone to pick a pattern.
+  const pickEdit = (ref: string) =>
+    Effect.gen(function* () {
+      const { song } = yield* SubscriptionRef.get(studio.view);
+      if (!song.patterns.length) return yield* studio.notify('info', 'No patterns yet: ask for one, or create one first.');
+      const lower = ref.trim().toLowerCase();
+      const hit = song.patterns.find((p) => p.id === ref.trim()) ?? song.patterns.find((p) => p.name.toLowerCase() === lower);
+      if (hit) return yield* Effect.sync(() => editPattern(hit.id));
+      yield* Effect.sync(() => {
+        let back = () => {};
+        const list = new FilterList(
+          'Edit which pattern? · type to narrow',
+          song.patterns.map((p) => ({ value: p.id, label: `${p.id} ${p.name}`, description: patternSummary(song, p) })),
+          ref,
+          (id) => {
+            back();
+            editPattern(id);
           },
           () => back(),
         );
@@ -931,6 +1231,7 @@ export const runTui = Effect.gen(function* () {
         versions: () => run(pickVersion),
         patterns: (filter) => run(pickPattern(filter)),
         rename: (title) => run(studio.rename(title)),
+        edit: (ref) => run(pickEdit(ref)),
         playPattern: (ref) => run(studio.playPattern(ref)),
         error: (text) => run(studio.notify('warning', text)),
         exit: () => run(Deferred.succeed(quit, undefined)),

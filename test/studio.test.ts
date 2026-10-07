@@ -144,3 +144,24 @@ test('sessions: unused ones are not kept, names find them, bad names fail', asyn
   // A new session can't take a name that's in use.
   await assert.rejects(run(() => Effect.void, { kind: 'new', name: 'acid jam' }), /already a session "acid-jam"/);
 });
+
+test('a hand edit is saved like any other, and the next message tells the agent', async () => {
+  await run(
+    (studio) =>
+      Effect.gen(function* () {
+        yield* turn(studio, 'a pattern', [['create_pattern', { name: 'riff', lengthBeats: 4, notes: [{ pitch: 'C4', start: 0, duration: 1 }] }]]);
+        yield* studio.setPatternNotes('p1', [{ pitch: 62, start: 1, duration: 0.5, velocity: 100 }]);
+        assert.deepEqual((yield* SubscriptionRef.get(studio.view)).song.patterns[0].notes, [{ pitch: 62, start: 1, duration: 0.5, velocity: 100 }]);
+        yield* turn(studio, 'now add a second note', []);
+        const said = (v: StudioView) => {
+          const m = v.conversation.entries.findLast((e) => e.kind === 'pi.user')?.model?.[0];
+          return m?.role === 'user' && typeof m.content !== 'string' ? m.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n') : '';
+        };
+        assert.match(said(yield* SubscriptionRef.get(studio.view)), /The user edited p1 by hand since your last turn/);
+        // Only once: the message after that doesn't repeat it.
+        yield* turn(studio, 'thanks', []);
+        assert.doesNotMatch(said(yield* SubscriptionRef.get(studio.view)), /edited p1 by hand/);
+      }),
+    { kind: 'new', name: 'hand edits' },
+  );
+});

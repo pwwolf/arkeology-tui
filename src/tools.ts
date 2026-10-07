@@ -549,8 +549,11 @@ export function makeComposer(transport?: Transport) {
  * collapse every section into the leading system prompt, where the model would
  * see the song after its own edits, before it made them.
  */
-export function songContext(song: SongDraft): string {
-  return `${SONG_OPEN}\nThe song when this message was sent:\n${describeSong(song)}\n</song>`;
+export function songContext(song: SongDraft, handEdited: readonly string[] = []): string {
+  const edited = handEdited.length
+    ? `\nThe user edited ${handEdited.join(', ')} by hand since your last turn; keep those changes unless asked to redo them.`
+    : '';
+  return `${SONG_OPEN}\nThe song when this message was sent:\n${describeSong(song)}${edited}\n</song>`;
 }
 
 export const SONG_OPEN = '<song>';

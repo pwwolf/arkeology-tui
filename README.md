@@ -97,6 +97,31 @@ piano roll that zooms out to fit (16ths, then 8ths, beats...). In that view,
 through the patterns, and <kbd>esc</kbd> closes it. It follows edits as they
 happen, so you can watch the agent rewrite a pattern while it loops.
 
+## Editing patterns by hand
+
+`/edit p3` (or `e` in a pattern's view, or `/edit` to pick one) opens the
+pattern on a grid and loops it while you edit, so each change is heard on the
+next pass.
+
+| Key | |
+| --- | --- |
+| arrows | move the cursor (<kbd>PgUp</kbd>/<kbd>PgDn</kbd> an octave, <kbd>Home</kbd>/<kbd>End</kbd> the ends) |
+| <kbd>enter</kbd> · click | add a note at the cursor, or remove the one there |
+| <kbd>backspace</kbd> | remove the note at the cursor |
+| <kbd>shift</kbd>+arrows | move the note: a step, a semitone, or to the next drum |
+| `[` `]` | shorter or longer by a step (with no note there: the length of new notes) |
+| `-` `+` | softer or louder (with no note there: the velocity of new notes) |
+| `,` `.` | a coarser or finer grid: beats, 8ths, 16ths, 32nds |
+| <kbd>space</kbd> | loop on or off |
+| `u` `U` | undo, redo |
+| <kbd>esc</kbd> | close (stopping the loop it started) |
+
+The grid shows notes, it doesn't quantize them: a humanized strum keeps its
+timing unless you move a note. Drum patterns show the common drums as rows, so
+you can add one the pattern doesn't use yet. Your edits are saved with the song
+as you make them, and your next message tells the agent which patterns you
+edited by hand, so it keeps them.
+
 ## Playing
 
 | Command | |
@@ -104,6 +129,7 @@ happen, so you can watch the agent rewrite a pattern while it loops.
 | `/play` | play the song from bar 1 |
 | `/play 5` · `/play 5-8` | from bar 5 · bars 5 to 8 |
 | `/play p3` | loop pattern p3 on its own, on its track's sound |
+| `/edit p3` | edit a pattern by hand on a grid, looping while you edit |
 | `/patterns` · `/patterns bass` | every pattern (type to narrow): where it plays; pick one to see its notes |
 | `/loop` · `/loop 5-8` | the same, repeating until `/stop` |
 | `/stop` | stop |
@@ -209,6 +235,7 @@ TypeScript run directly by Node (type stripping), written with
 | `src/resume.ts` | the `--resume` picker |
 | `src/config.ts` | `AppConfig`: `ARK_DATA_DIR`, `ARK_MODEL`, `.env` loading |
 | `src/render.ts` | song → timed MIDI messages for a range of bars, each for its track's output |
+| `src/editor.ts` | the pattern editor's grid and edits |
 | `src/patternview.ts` | a pattern for people: where it's used, its notes as a grid or piano roll |
 | `src/guitar.ts` | guitar chord shapes and strumming |
 | `src/automation.ts` | automation: CC ramps on clips, split across clips, moving with them |
