@@ -102,8 +102,8 @@ export interface StudioApi {
   readonly play: (range: PlayRange) => Effect.Effect<string>;
   /** Replace a pattern's notes: the pattern editor's edits, saved like any other. */
   readonly setPatternNotes: (id: string, notes: readonly Note[]) => Effect.Effect<void>;
-  /** Loop one pattern on its own, on its track's sound: by id ("p3") or name. */
-  readonly playPattern: (ref: string) => Effect.Effect<string>;
+  /** Loop one pattern on its own, on its track's sound: by id ("p3") or name, from `from` beats in. */
+  readonly playPattern: (ref: string, from?: number) => Effect.Effect<string>;
   readonly stop: Effect.Effect<string>;
   /** Show a notice under the conversation. */
   readonly notify: (level: Notice['level'], text: string) => Effect.Effect<void>;
@@ -392,7 +392,7 @@ const make = (which: Which) =>
           : `Playing ${what}.`;
       });
 
-    const playPattern = (ref: string) =>
+    const playPattern = (ref: string, from = 0) =>
       Effect.gen(function* () {
         const { song, transport } = yield* SubscriptionRef.get(view);
         const lower = ref.trim().toLowerCase();
@@ -402,8 +402,9 @@ const make = (which: Which) =>
         if (!pattern.notes.length) return `${pattern.id} "${pattern.name}" has no notes to play.`;
         yield* update({ transport: { ...transport, range: null, pattern: pattern.id } });
         yield* player.load(rendered, true);
-        yield* player.play(song.bpm);
-        return `Looping ${pattern.id} "${pattern.name}" on its own. /stop stops it.`;
+        const start = Math.max(0, Math.min(from, pattern.lengthBeats - 1e-6));
+        yield* player.play(song.bpm, start);
+        return `Looping ${pattern.id} "${pattern.name}" on its own${start > 0 ? ` from beat ${Math.round(start * 1000) / 1000 + 1}` : ''}. /stop stops it.`;
       });
 
     const ports = Effect.gen(function* () {
@@ -453,7 +454,7 @@ const make = (which: Which) =>
           Effect.asVoid,
           Effect.catch(fail),
         ),
-      playPattern: (ref) => playPattern(ref).pipe(Effect.tap((text) => notice('info', text))),
+      playPattern: (ref, from) => playPattern(ref, from).pipe(Effect.tap((text) => notice('info', text))),
       stop: player.stop.pipe(Effect.as('Stopped.')),
       notify: notice,
       setPort: (want, track) =>

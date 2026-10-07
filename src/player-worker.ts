@@ -16,7 +16,8 @@ import type { RenderEvent } from './render.ts';
 export type ToWorker =
   | { type: 'outputs'; wants: readonly string[] }
   | { type: 'load'; events: readonly RenderEvent[]; length: number; loop: boolean }
-  | { type: 'play'; bpm: number }
+  /** Start at `from` beats into what is loaded (0: the beginning). */
+  | { type: 'play'; bpm: number; from?: number }
   | { type: 'stop' }
   | { type: 'bpm'; bpm: number }
   | { type: 'panic' }
@@ -142,14 +143,16 @@ function releaseAll() {
 
 // ---------------------------------------------------------------- transport
 
-function start(newBpm: number) {
+function start(newBpm: number, from = 0) {
   releaseAll();
   bpm = newBpm;
   anchorTime = performance.now();
   anchorAbs = 0;
   lastAbs = 0;
-  pos = 0;
-  idx = 0;
+  pos = Math.max(0, Math.min(from, length));
+  idx = lowerBound(pos);
+  // Starting part way: the program changes and controllers before that point set up the sound first.
+  for (let i = 0; i < idx; i++) if ((events[i].data[0] & 0xf0) !== 0x90) send(events[i].out, events[i].data);
   playing = true;
 }
 
@@ -241,7 +244,7 @@ function handle(msg: ToWorker) {
       idx = lowerBound(pos);
       break;
     case 'play':
-      start(msg.bpm);
+      start(msg.bpm, msg.from);
       break;
     case 'stop':
       stop();

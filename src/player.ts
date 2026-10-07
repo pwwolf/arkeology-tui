@@ -25,7 +25,8 @@ export interface PlayerApi {
   readonly scan: Effect.Effect<PlayerState>;
   /** Replace what plays. While playing, it continues from the same position. */
   readonly load: (rendered: Rendered, loop: boolean) => Effect.Effect<void>;
-  readonly play: (bpm: number) => Effect.Effect<void>;
+  /** Play what is loaded, from `from` beats in (default the beginning). */
+  readonly play: (bpm: number, from?: number) => Effect.Effect<void>;
   readonly setBpm: (bpm: number) => Effect.Effect<void>;
   readonly stop: Effect.Effect<void>;
 }
@@ -92,8 +93,8 @@ export class Player extends Context.Service<Player, PlayerApi>()('ark/Player') {
           }),
         ),
         load: (rendered, loop) => send({ type: 'load', events: rendered.events, length: rendered.length, loop }),
-        play: (bpm) =>
-          SubscriptionRef.update(state, (s) => ({ ...s, playing: true, beat: 0 })).pipe(Effect.andThen(send({ type: 'play', bpm }))),
+        play: (bpm, from = 0) =>
+          SubscriptionRef.update(state, (s) => ({ ...s, playing: true, beat: from })).pipe(Effect.andThen(send({ type: 'play', bpm, from }))),
         setBpm: (bpm) => send({ type: 'bpm', bpm }),
         stop: send({ type: 'stop' }).pipe(Effect.andThen(SubscriptionRef.update(state, (s) => ({ ...s, playing: false })))),
       };

@@ -530,7 +530,8 @@ class PatternPanel implements Component, Focusable {
 
 interface EditorActions {
   save(id: string, notes: readonly Note[]): void;
-  play(id: string): void;
+  /** Loop the pattern from `from` beats in. */
+  play(id: string, from: number): void;
   stop(): void;
   close(): void;
 }
@@ -661,10 +662,12 @@ class PatternEditor implements Component, Focusable {
       this.#status = `grid: ${GRID_NAMES[next]}`;
       return;
     }
+    // Space: play from the beginning, or stop. p: play from the cursor (again from there if playing).
     if (data === ' ') {
       const t = this.#view()?.transport;
-      return t?.playing && t.pattern === this.id ? this.#actions.stop() : this.#actions.play(this.id);
+      return t?.playing && t.pattern === this.id ? this.#actions.stop() : this.#actions.play(this.id, 0);
     }
+    if (data === 'p') return this.#actions.play(this.id, c.step * g.stepBeats);
     if (data === 'u') return this.#history(this.#undo, this.#redo, 'undo');
     if (data === 'U') return this.#history(this.#redo, this.#undo, 'redo');
   }
@@ -748,7 +751,7 @@ class PatternEditor implements Component, Focusable {
       }).join('');
       lines.push(`${isCursorRow ? yellow(label) : gray(label)} ${cells}`);
     }
-    lines.push(gray('arrows move · enter add/remove · shift+arrows move note · [ ] length · - + velocity · , . grid · space loop · u/U undo/redo · esc'));
+    lines.push(gray('arrows move · enter add/remove · shift+arrows move note · [ ] length · - + velocity · , . grid · space play/stop · p play from cursor · u/U undo/redo · esc'));
     return lines.map((l) => truncateToWidth(l, width));
   }
 
@@ -940,7 +943,7 @@ class ComposerTui {
       { name: 'fork', description: 'Try something in a copy of this version', argumentHint: '[name]' },
       { name: 'versions', description: 'See every version and switch between them' },
       { name: 'mcp', description: "Reconnect the apps in mcp.json (e.g. a synth) whose tools the agent uses" },
-      { name: 'edit', description: 'Edit a pattern by hand on a grid, looping while you edit', argumentHint: '[p3]' },
+      { name: 'edit', description: 'Edit a pattern by hand on a grid', argumentHint: '[p3]' },
       { name: 'name', description: 'Name this session, for --resume and --session', argumentHint: '<name>' },
       { name: 'quit', description: 'Quit; your session is saved' },
     ];
@@ -1111,24 +1114,25 @@ export const runTui = Effect.gen(function* () {
     return studio.setPort(m[2] === 'default' ? '' : m[2], track);
   };
 
-  // The editor: loops the pattern while open (unless something else was already looping it), stops it on close.
+  // The editor plays nothing until asked (space, p); closing it stops what it started.
   const editPattern = (id: string) => {
     let back = () => {};
-    const before = tui.latest?.transport;
-    const startedLoop = !(before?.playing && before.pattern === id);
+    let started = false;
     const editor = new PatternEditor(id, () => tui.latest, {
       save: (p, notes) => run(studio.setPatternNotes(p, notes)),
-      play: (p) => run(studio.playPattern(p)),
+      play: (p, from) => {
+        started = true;
+        run(studio.playPattern(p, from));
+      },
       stop: () => run(studio.stop),
       close: () => {
         const t = tui.latest?.transport;
-        if (startedLoop && t?.playing && t.pattern === id) run(studio.stop);
+        if (started && t?.playing && t.pattern === id) run(studio.stop);
         back();
       },
     });
     editor.terminalRows = () => tui.ui.terminal.rows;
     back = tui.mount(editor);
-    if (startedLoop) run(studio.playPattern(id));
   };
 
   // Every pattern, narrowed by typing; picking one shows its notes.

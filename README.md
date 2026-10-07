@@ -100,8 +100,8 @@ happen, so you can watch the agent rewrite a pattern while it loops.
 ## Editing patterns by hand
 
 `/edit p3` (or `e` in a pattern's view, or `/edit` to pick one) opens the
-pattern on a grid and loops it while you edit, so each change is heard on the
-next pass.
+pattern on a grid. <kbd>space</kbd> plays it, looping, from the beginning, and
+`p` from the cursor; while it plays, each change is heard on the next pass.
 
 | Key | |
 | --- | --- |
@@ -112,9 +112,10 @@ next pass.
 | `[` `]` | shorter or longer by a step (with no note there: the length of new notes) |
 | `-` `+` | softer or louder (with no note there: the velocity of new notes) |
 | `,` `.` | a coarser or finer grid: beats, 8ths, 16ths, 32nds |
-| <kbd>space</kbd> | loop on or off |
+| <kbd>space</kbd> | play from the beginning (looping), or stop |
+| `p` | play from the cursor (again from there while playing) |
 | `u` `U` | undo, redo |
-| <kbd>esc</kbd> | close (stopping the loop it started) |
+| <kbd>esc</kbd> | close (stopping playback it started) |
 
 The grid shows notes, it doesn't quantize them: a humanized strum keeps its
 timing unless you move a note. Drum patterns show the common drums as rows, so
@@ -129,7 +130,7 @@ edited by hand, so it keeps them.
 | `/play` | play the song from bar 1 |
 | `/play 5` · `/play 5-8` | from bar 5 · bars 5 to 8 |
 | `/play p3` | loop pattern p3 on its own, on its track's sound |
-| `/edit p3` | edit a pattern by hand on a grid, looping while you edit |
+| `/edit p3` | edit a pattern by hand on a grid |
 | `/patterns` · `/patterns bass` | every pattern (type to narrow): where it plays; pick one to see its notes |
 | `/loop` · `/loop 5-8` | the same, repeating until `/stop` |
 | `/stop` | stop |
