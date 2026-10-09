@@ -169,7 +169,7 @@ test('a hand edit is saved like any other, and the next message tells the agent'
 /** A stand-in player: remembers the take Studio starts, and lets a test push recording events. */
 function fakePlayer(name: string) {
   const events = Effect.runSync(PubSub.unbounded<RecordEvent>());
-  const fake = { take: undefined as number | undefined };
+  const fake = { take: undefined as number | undefined, loaded: [] as readonly { data: readonly number[]; out: string }[] };
   const state = Effect.runSync(SubscriptionRef.make<PlayerState>({ playing: false, beat: 0, ports: [], connected: {}, inputs: ['test keys'] }));
   const player: PlayerApi = {
     state,
@@ -178,7 +178,7 @@ function fakePlayer(name: string) {
     setOutputs: () => Effect.void,
     excludeInputs: () => Effect.void,
     scan: SubscriptionRef.get(state),
-    load: () => Effect.void,
+    load: (rendered) => Effect.sync(() => void (fake.loaded = rendered.events)),
     play: (_bpm, _from, record) => Effect.sync(() => void (fake.take = record)),
     setBpm: () => Effect.void,
     stop: Effect.void,
@@ -277,6 +277,37 @@ test('a running take is not ended by playing its pattern or by the agent', async
       const ended = () => SubscriptionRef.get(studio.view).pipe(Effect.map((v) => v.notices.some((x) => x.text === 'Recording into p1 stopped: kept 1 note.')));
       for (let i = 0; i < 100 && !(yield* ended()); i++) yield* Effect.sleep('20 millis');
       assert.ok(yield* ended());
+    }).pipe(Effect.scoped, Effect.provide(layer)),
+  );
+});
+
+test('the click sounds while recording, on channel 10 of the track\'s output, and can be turned off or always on', async () => {
+  const { layer, fake, push } = fakePlayer('click');
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const studio = yield* Studio;
+      yield* turn(studio, 'a synth track', [['set_track', { track: 1, port: 'arkeology', sendProgram: false }]]);
+      const clicks = () => fake.loaded.filter((e) => e.data[0] === 0x99 && e.data[1] === 37);
+      const notes = [{ pitch: 60, start: 0, duration: 1, velocity: 90 }];
+      // Recording a 2-bar pattern: 8 clicks, to the track's output.
+      yield* studio.recordNew({ bars: 2, track: 1 });
+      assert.equal(clicks().length, 8);
+      assert.ok(clicks().every((e) => e.out === 'arkeology'));
+      yield* push({ type: 'take-end', take: fake.take!, beat: 0 });
+      for (let i = 0; i < 50 && (yield* SubscriptionRef.get(studio.view)).transport.recording; i++) yield* Effect.sleep('20 millis');
+      // Playing a pattern normally: no click.
+      yield* studio.setPatternNotes('p1', notes);
+      yield* studio.playPattern('p1');
+      assert.equal(clicks().length, 0);
+      // Off: none while recording either. Always: on ordinary playback too.
+      assert.equal(yield* studio.setClick({ when: 'off' }), 'Click off.');
+      yield* studio.record('p1');
+      assert.equal(clicks().length, 0);
+      yield* push({ type: 'take-end', take: fake.take!, beat: 0 });
+      for (let i = 0; i < 50 && (yield* SubscriptionRef.get(studio.view)).transport.recording; i++) yield* Effect.sleep('20 millis');
+      assert.match(yield* studio.setClick({ when: 'always', channel: 10 }), /^Click always on: a rim on channel 10 of the played track's output\.$/);
+      yield* studio.playPattern('p1');
+      assert.equal(clicks().length, 8);
     }).pipe(Effect.scoped, Effect.provide(layer)),
   );
 });

@@ -8,6 +8,7 @@
 // render starts, so playing from anywhere (or looping) sounds the same each time.
 
 import { type Point, valueAt } from './automation.ts';
+export { soundsDuringCountIn } from './countin.ts';
 import { beatsPerBar, type Song, type SongDraft } from './song.ts';
 
 /** How finely a ramp is followed, in beats; a CC is only sent when its 0-127 value changes. */
@@ -22,6 +23,8 @@ export interface RenderEvent {
   readonly data: readonly number[];
   /** For note-ons: length in beats. */
   readonly duration?: number;
+  /** The metronome click, not the music: it sounds during a recording's count-in. */
+  readonly click?: boolean;
 }
 
 
@@ -105,9 +108,40 @@ function ccRamp(points: readonly Point[], clipEnd: number): Point[] {
   return out;
 }
 
-/** Every output a song plays to: the default and each track's own. */
+/** Every output a song plays to: the default, each track's own, and the click's. */
 export function outputsOf(song: Song | SongDraft, defaultPort: string): string[] {
-  return [...new Set([defaultPort, ...song.tracks.flatMap((t) => (t.port ? [t.port] : []))])];
+  return [...new Set([defaultPort, ...song.tracks.flatMap((t) => (t.port ? [t.port] : [])), ...(song.click?.port ? [song.click.port] : [])])];
+}
+
+/** The click: a rim (GM drum note 37) on every beat, louder on each bar's first. */
+export const CLICK_NOTE = 37;
+
+/** Where the click goes: its own settings, else channel 10 of `fallbackPort`. */
+export function clickSettings(song: Song | SongDraft, fallbackPort: string) {
+  return { when: song.click?.when ?? 'record', channel: song.click?.channel ?? 10, out: song.click?.port ?? fallbackPort };
+}
+
+/**
+ * Click events for `length` beats from beat `from` of the song (bars count
+ * from beat 0), as a render's events: beats from the start of the render.
+ */
+export function clickEvents(song: Song | SongDraft, length: number, out: string, channel: number, from = 0): RenderEvent[] {
+  const bpb = beatsPerBar(song);
+  const events: RenderEvent[] = [];
+  for (let beat = Math.ceil(from - 1e-9) || 0; beat < from + length - 1e-9; beat++) {
+    const downbeat = Math.abs(beat % bpb) < 1e-9;
+    events.push({ beat: beat - from, out, data: [0x90 | (channel - 1), CLICK_NOTE, downbeat ? 120 : 72], duration: 0.1, click: true });
+  }
+  return events;
+}
+
+/** A render with the click added, kept in time order (controllers and programs first at the same beat). */
+export function withClick(rendered: Rendered, click: readonly RenderEvent[]): Rendered {
+  if (!click.length) return rendered;
+  const first = rendered.events.filter((e) => e.beat === 0 && (e.data[0] & 0xf0) !== 0x90);
+  const rest = rendered.events.slice(first.length);
+  const timed = [...rest, ...click].sort((a, b) => a.beat - b.beat || Number((a.data[0] & 0xf0) === 0x90) - Number((b.data[0] & 0xf0) === 0x90));
+  return { events: [...first, ...timed], length: rendered.length };
 }
 
 /**

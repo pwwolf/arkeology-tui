@@ -84,6 +84,17 @@ export const Song = Schema.Struct({
   key: Schema.optional(Schema.String),
   /** Part of the name of the MIDI output tracks play to unless they name their own; the studio default when absent. */
   port: Schema.optional(Schema.String),
+  /**
+   * The metronome click: when it sounds (while recording, by default), on which
+   * channel (10, the drum channel) and output (the played track's, by default).
+   */
+  click: Schema.optional(
+    Schema.Struct({
+      when: Schema.Literals(['record', 'always', 'off']),
+      channel: Channel,
+      port: Schema.optional(Schema.String),
+    }),
+  ),
   tracks: Schema.Array(Track),
   patterns: Schema.Array(Pattern),
   /** Counter for pattern ids, so an id is never reused after a delete. */

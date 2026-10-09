@@ -56,7 +56,7 @@ import {
 } from './editor.ts';
 import { drumName } from './gm.ts';
 import { patternSummary, roll } from './patternview.ts';
-import { parseRecordArgs } from './recorder.ts';
+import { parseClickArgs, parseRecordArgs } from './recorder.ts';
 import { beatsPerBar, isDrumPattern, type Note, pitchName, type SongDraft, songBars } from './song.ts';
 import { AppConfig } from './config.ts';
 import { PromptHistory } from './history.ts';
@@ -789,6 +789,7 @@ interface Handlers {
   edit(ref: string): void;
   record(arg: string): void;
   inputs(): void;
+  click(arg: string): void;
   playPattern(ref: string): void;
   error(text: string): void;
   exit(): void;
@@ -843,6 +844,7 @@ class ComposerTui {
       if (command === '/edit') return handlers.edit(arg);
       if (command === '/record') return handlers.record(arg);
       if (command === '/inputs') return handlers.inputs();
+      if (command === '/click') return handlers.click(arg);
       if (command === '/play' || command === '/loop') {
         const range = parseRange(arg, command === '/loop');
         return typeof range === 'string' ? handlers.error(range) : handlers.play(range);
@@ -959,6 +961,7 @@ class ComposerTui {
       { name: 'mcp', description: "Reconnect the apps in mcp.json (e.g. a synth) whose tools the agent uses" },
       { name: 'record', description: 'Record what you play on a MIDI keyboard into a pattern, or a new one (q16 snaps to 16ths)', argumentHint: '[p3 | new [2 bars] [track 3] [name]] [q16]' },
       { name: 'inputs', description: 'The MIDI keyboards listened to for recording' },
+      { name: 'click', description: 'The metronome click: off, while recording, or always; its channel and output', argumentHint: '[off|record|always] [channel] [output|track]' },
       { name: 'edit', description: 'Edit a pattern by hand on a grid', argumentHint: '[p3]' },
       { name: 'name', description: 'Name this session, for --resume and --session', argumentHint: '<name>' },
       { name: 'quit', description: 'Quit; your session is saved' },
@@ -1288,6 +1291,7 @@ export const runTui = Effect.gen(function* () {
         rename: (title) => run(studio.rename(title)),
         edit: (ref) => run(pickEdit(ref)),
         record: (arg) => run(pickRecord(arg)),
+        click: (arg) => run(studio.setClick(parseClickArgs(arg))),
         inputs: () =>
           run(
             Effect.flatMap(SubscriptionRef.get(studio.view), ({ transport }) =>

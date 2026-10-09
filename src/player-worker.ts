@@ -17,6 +17,7 @@
 
 import { parentPort, receiveMessageOnPort, workerData } from 'node:worker_threads';
 import { Output } from '@julusian/midi';
+import { soundsDuringCountIn } from './countin.ts';
 import type { RenderEvent } from './render.ts';
 
 export type ToWorker =
@@ -211,6 +212,8 @@ function tick(now: number) {
     while (idx < events.length && events[idx].beat < end - 1e-9) {
       const e = events[idx++];
       const at = windowAbs + (e.beat - pos);
+      // A recording's count-in: the click counts you in, the pattern waits for the downbeat.
+      if (!soundsDuringCountIn(e, at, capture?.startAbs)) continue;
       if ((e.data[0] & 0xf0) === 0x90) noteOn(e, at);
       else send(e.out, e.data);
     }

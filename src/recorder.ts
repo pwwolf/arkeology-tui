@@ -103,6 +103,25 @@ export function overdub(existing: readonly Note[], played: readonly Note[]): Not
   return [...existing, ...played.filter((n) => !seen.has(key(n)))].sort((a, b) => a.start - b.start || a.pitch - b.pitch);
 }
 
+/**
+ * What "/click" was asked: "off", "record" or "always"; a channel (1-16); an
+ * output by part of its name, or "track" for the played track's.
+ */
+export function parseClickArgs(arg: string): { when?: 'record' | 'always' | 'off'; channel?: number; port?: string } {
+  const out: { when?: 'record' | 'always' | 'off'; channel?: number; port?: string } = {};
+  const rest: string[] = [];
+  for (const w of arg.split(/\s+/).filter(Boolean)) {
+    const lower = w.toLowerCase();
+    if (lower === 'off' || lower === 'record' || lower === 'always') out.when = lower;
+    else if (lower === 'on') out.when = 'record';
+    else if (/^\d+$/.test(w) && Number(w) >= 1 && Number(w) <= 16) out.channel = Number(w);
+    else if (lower === 'track' || lower === 'default') out.port = '';
+    else rest.push(w);
+  }
+  if (rest.length) out.port = rest.join(' ');
+  return out;
+}
+
 export interface RecordArgs {
   /** A pattern to record into, by id or name; absent with `fresh`. */
   readonly ref?: string;

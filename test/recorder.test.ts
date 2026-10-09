@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { overdub, parseRecordArgs, Take } from '../src/recorder.ts';
+import { overdub, parseClickArgs, parseRecordArgs, Take } from '../src/recorder.ts';
 
 const on = (pitch: number, velocity = 100) => [0x90, pitch, velocity];
 const off = (pitch: number) => [0x80, pitch, 64];
@@ -112,4 +112,11 @@ test('reading /record: an existing pattern, or a new one with its length, track 
   assert.deepEqual(parseRecordArgs('new 4bars track 2 "verse riff" q8'), { fresh: true, bars: 4, track: 2, name: 'verse riff', quantize: 0.5 });
   assert.deepEqual(parseRecordArgs('new 1 bar chorus hook'), { fresh: true, bars: 1, name: 'chorus hook' });
   assert.deepEqual(parseRecordArgs(''), { fresh: false });
+});
+
+test('reading /click', () => {
+  assert.deepEqual(parseClickArgs(''), {});
+  assert.deepEqual(parseClickArgs('off'), { when: 'off' });
+  assert.deepEqual(parseClickArgs('always 10 arkeology synth'), { when: 'always', channel: 10, port: 'arkeology synth' });
+  assert.deepEqual(parseClickArgs('track'), { port: '' });
 });

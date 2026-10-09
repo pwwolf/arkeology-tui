@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { outputsOf, renderPattern, renderSong } from '../src/render.ts';
+import { clickEvents, clickSettings, outputsOf, renderPattern, renderSong, soundsDuringCountIn, withClick } from '../src/render.ts';
 import { emptySong, type SongDraft } from '../src/song.ts';
 
 function song(): SongDraft {
@@ -95,4 +95,32 @@ test('a track without a program sends no program change, so the device keeps its
     assert.equal(r.events.filter((e) => (e.data[0] & 0xf0) === 0xc0).length, 0);
     assert.ok(r.events.some((e) => (e.data[0] & 0xf0) === 0x90));
   }
+});
+
+test('the click: a rim on every beat, louder on the bar, mixed into a render in time', () => {
+  const s = song();
+  const click = clickEvents(s, 8, 'synth', 10);
+  assert.deepEqual(click.map((e) => [e.beat, e.data[0], e.data[1], e.data[2]]), [
+    [0, 0x99, 37, 120], [1, 0x99, 37, 72], [2, 0x99, 37, 72], [3, 0x99, 37, 72],
+    [4, 0x99, 37, 120], [5, 0x99, 37, 72], [6, 0x99, 37, 72], [7, 0x99, 37, 72],
+  ]);
+  // From bar 2 of the song: beats count from there, bars stay where they are.
+  assert.deepEqual(clickEvents(s, 2, 'synth', 10, 3).map((e) => [e.beat, e.data[2]]), [[0, 72], [1, 120]]);
+  const mixed = withClick(renderPattern(s, 'p1', 'synth'), clickEvents(s, 4, 'synth', 10));
+  assert.equal(mixed.events[0].data[0], 0xc1, 'the program change still comes first');
+  assert.ok(mixed.events.every((e, i) => i === 0 || e.beat >= mixed.events[i - 1].beat), 'in time order');
+  assert.deepEqual(clickSettings(s, 'synth'), { when: 'record', channel: 10, out: 'synth' });
+});
+
+test("during a recording's count-in only the click sounds; the pattern waits for the downbeat", () => {
+  const note = { beat: 0, out: 'synth', data: [0x90, 60, 90], duration: 1 };
+  const click = { ...note, data: [0x99, 37, 72], click: true };
+  const program = { beat: 0, out: 'synth', data: [0xc0, 5] };
+  // Capture starts at absolute beat 4: before it, the count-in.
+  assert.equal(soundsDuringCountIn(note, 3, 4), false);
+  assert.equal(soundsDuringCountIn(click, 3, 4), true);
+  assert.equal(soundsDuringCountIn(program, 3, 4), true);
+  // From the downbeat on, everything; and when not recording, everything.
+  assert.equal(soundsDuringCountIn(note, 4, 4), true);
+  assert.equal(soundsDuringCountIn(note, 3, undefined), true);
 });
