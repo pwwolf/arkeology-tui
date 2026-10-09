@@ -21,10 +21,10 @@ import {
   type Submission,
 } from '@earendil-works/pi-durable';
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
-import { Context, Effect, Layer, Stream, SubscriptionRef } from 'effect';
+import { Context, Effect, Layer, PubSub, Stream, SubscriptionRef } from 'effect';
 import { AppConfig, type ModelRef } from './config.ts';
 import { type SessionError, Sessions, type Which } from './sessions.ts';
-import { beatsPerBar, emptySong, findTrack, type Note, setTrack, type SongDraft, writeNotes } from './song.ts';
+import { beatsPerBar, createPattern, emptySong, findPattern, findTrack, type Note, setTrack, type SongDraft, writeNotes } from './song.ts';
 import { Models } from './models.ts';
 import { applySongEdit, makeComposer, SONG_OPEN, SongDoc, songContext } from './tools.ts';
 import { initialVersions, undoPoint, type VersionItem, versionLabel, VersionsDoc, type VersionsState, versionTree } from './versions.ts';
@@ -32,6 +32,7 @@ import { TitleDoc } from './catalog.ts';
 import { McpServers, type ServerStatus } from './mcp.ts';
 import { Player } from './player.ts';
 import { describePorts, missingOutputs } from './ports.ts';
+import { overdub, Take } from './recorder.ts';
 import { outputsOf, renderPattern, renderSong } from './render.ts';
 
 const context = BACKGROUND_CONTEXT;
@@ -85,6 +86,10 @@ export interface Transport {
   readonly ports: readonly string[];
   /** Each output asked for, and the port it is connected to or null. */
   readonly connected: Readonly<Record<string, string | null>>;
+  /** While recording into a pattern: which, and whether the count-in is still going. */
+  readonly recording: { readonly pattern: string; readonly countingIn: boolean; readonly pass: number } | null;
+  /** MIDI inputs (keyboards) listened to for recording. */
+  readonly inputs: readonly string[];
 }
 
 export function agentOf(view: ConversationView): AgentState {
@@ -111,6 +116,17 @@ export interface StudioApi {
   readonly setPort: (want: string, track?: number) => Effect.Effect<string>;
   /** Look for MIDI outputs now; the answer lists them and what plays to each. */
   readonly ports: Effect.Effect<string>;
+  /**
+   * Record what the keyboard plays into a pattern: it loops on its track's
+   * sound, a bar of count-in first, and each pass adds what was played.
+   * `quantize` snaps starts (0.25 for 16ths). /stop ends it.
+   */
+  readonly record: (ref: string, quantize?: number) => Effect.Effect<string>;
+  /**
+   * Record into a new, empty pattern: `bars` long (default 1), on `track`
+   * (default the first track), named `name` (default "take N").
+   */
+  readonly recordNew: (options: { bars?: number; track?: number; name?: string; quantize?: number }) => Effect.Effect<string>;
   /** Reconnect every MCP server in mcp.json; the answer says which are connected. */
   readonly mcp: Effect.Effect<string>;
   /** Go back to before the last message, in a new version; the undone turn stays in the old one. */
@@ -145,13 +161,21 @@ const make = (which: Which) =>
     const player = yield* Player;
     // The agent's play and stop tools call the studio's, which exist once the studio is built.
     let studio: StudioApi | undefined;
+    /** The pattern being recorded into now, if a take is running: the agent must not interrupt it. */
+    let recordingInto: () => string | undefined = () => undefined;
+    const busyRecording = (what: string) => {
+      const pattern = recordingInto();
+      return pattern === undefined
+        ? undefined
+        : `The user is recording into ${pattern} on their keyboard right now, so I didn't ${what}: starting playback would end their take. Wait until they /stop.`;
+    };
     const runPromise = Effect.runPromiseWith(yield* Effect.context<never>());
     const registry = createRegistry();
     registry.install(
       makeComposer({
-        play: (range) => runPromise(studio!.play({ ...range, loop: range.loop })),
-        playPattern: (ref) => runPromise(studio!.playPattern(ref)),
-        stop: () => runPromise(studio!.stop),
+        play: (range) => Promise.resolve(busyRecording("start playback")).then((busy) => busy ?? runPromise(studio!.play({ ...range, loop: range.loop }))),
+        playPattern: (ref) => Promise.resolve(busyRecording(`play ${ref}`)).then((busy) => busy ?? runPromise(studio!.playPattern(ref))),
+        stop: () => Promise.resolve(busyRecording('stop playback')).then((busy) => busy ?? runPromise(studio!.stop)),
         ports: () => runPromise(studio!.ports),
       }),
     );
@@ -239,7 +263,17 @@ const make = (which: Which) =>
         variablePrice: m.cost.input < 0 || m.cost.output < 0,
       })),
       notices: [],
-      transport: { playing: false, beat: 0, range: null, pattern: null, defaultPort: config.midiPort, ports: [], connected: {} },
+      transport: {
+        playing: false,
+        beat: 0,
+        range: null,
+        pattern: null,
+        defaultPort: config.midiPort,
+        ports: [],
+        connected: {},
+        recording: null,
+        inputs: [],
+      },
       version: { id: current.id, label: yield* labelOf(current.id) },
     });
     const update = (patch: Partial<StudioView>) => SubscriptionRef.update(view, (v) => ({ ...v, ...patch }));
@@ -254,6 +288,8 @@ const make = (which: Which) =>
         outputsKey = wants.join('\n');
         yield* SubscriptionRef.update(view, (v) => ({ ...v, transport: { ...v.transport, defaultPort: defaultPort(song) } }));
         yield* player.setOutputs(wants);
+        // Never record what ark-tui itself plays: an input that is also an output (an IAC bus) is left alone.
+        yield* player.excludeInputs(wants);
       });
     yield* syncOutputs((yield* SubscriptionRef.get(view)).song);
 
@@ -327,7 +363,7 @@ const make = (which: Which) =>
           const offset = v.transport.range && !v.transport.pattern ? (v.transport.range.fromBar - 1) * beatsPerBar(v.song) : 0;
           return {
             ...v,
-            transport: { ...v.transport, playing: p.playing, beat: offset + p.beat, ports: p.ports, connected: p.connected },
+            transport: { ...v.transport, playing: p.playing, beat: offset + p.beat, ports: p.ports, connected: p.connected, inputs: p.inputs },
           };
         }),
       ),
@@ -392,19 +428,33 @@ const make = (which: Which) =>
           : `Playing ${what}.`;
       });
 
+    /** A warning when a pattern's track plays to an output that isn't connected (playing it would be silent). */
+    const unheard = (song: SongDraft, patternId: string) =>
+      Effect.gen(function* () {
+        const pattern = song.patterns.find((p) => p.id === patternId);
+        const track = song.tracks.find((t) => t.number === pattern?.track) ?? song.tracks.find((t) => t.clips.some((c) => c.pattern === patternId));
+        const want = track?.port ?? defaultPort(song);
+        const state = yield* SubscriptionRef.get(player.state);
+        if (state.connected[want]) return '';
+        const where = track ? `track ${track.number}` : 'no track';
+        return ` But it plays on ${where} to "${want}", which isn't connected (outputs: ${state.ports.join(', ') || 'none'}), so you won't hear it: /port ${track ? `${track.number} ` : ''}<output> sends it somewhere you will.`;
+      });
+
     const playPattern = (ref: string, from = 0) =>
       Effect.gen(function* () {
         const { song, transport } = yield* SubscriptionRef.get(view);
         const lower = ref.trim().toLowerCase();
         const pattern = song.patterns.find((p) => p.id === ref.trim()) ?? song.patterns.find((p) => p.name.toLowerCase() === lower);
         if (!pattern) return `No pattern "${ref}"; patterns: ${song.patterns.map((p) => `${p.id} (${p.name})`).join(', ') || 'none yet'}.`;
+        // Already recording into it: the take goes on rather than restarting (which would end it).
+        if (recordingInto() === pattern.id) return `Already recording into ${pattern.id}: keep playing. /stop ends the take.`;
         const rendered = renderPattern(song, pattern.id, defaultPort(song));
         if (!pattern.notes.length) return `${pattern.id} "${pattern.name}" has no notes to play.`;
         yield* update({ transport: { ...transport, range: null, pattern: pattern.id } });
         yield* player.load(rendered, true);
         const start = Math.max(0, Math.min(from, pattern.lengthBeats - 1e-6));
         yield* player.play(song.bpm, start);
-        return `Looping ${pattern.id} "${pattern.name}" on its own${start > 0 ? ` from beat ${Math.round(start * 1000) / 1000 + 1}` : ''}. /stop stops it.`;
+        return `Looping ${pattern.id} "${pattern.name}" on its own${start > 0 ? ` from beat ${Math.round(start * 1000) / 1000 + 1}` : ''}. /stop stops it.${yield* unheard(song, pattern.id)}`;
       });
 
     const ports = Effect.gen(function* () {
@@ -415,6 +465,131 @@ const make = (which: Which) =>
 
     /** Patterns edited by hand since the last message, for the agent to hear about. */
     const handEdited = new Set<string>();
+
+    /** Replace a pattern's notes, as a hand edit the agent will hear about. */
+    const savePatternNotes = (id: string, notes: readonly Note[]) =>
+      Effect.tryPromise(() =>
+        current.commit(
+          (tx) => applySongEdit(tx, current.id, (song) => Effect.as(writeNotes(song, id, notes.map((n) => ({ ...n })), 'replace'), '')),
+          context,
+        ),
+      ).pipe(
+        Effect.tap(() => Effect.sync(() => handEdited.add(id))),
+        Effect.asVoid,
+        Effect.catch(fail),
+      );
+
+    // Recording: takes being played in, by number, saved once a pass (each save re-renders the loop) and at
+    // their end. A take ending as the next starts reports its end late: the number says which take it was.
+    const takes = new Map<number, { pattern: string; take: Take; channel: number; track: string; warned: boolean; kept: number }>();
+    let currentTake = 0;
+    recordingInto = () => takes.get(currentTake)?.pattern;
+    const setRecording = (recording: Transport['recording']) =>
+      SubscriptionRef.update(view, (v) => ({ ...v, transport: { ...v.transport, recording } }));
+    /**
+     * Add a pass's notes to the pattern. The merge happens inside the save, on
+     * the pattern as stored: the view can lag a save behind, and merging onto
+     * it could drop the pass just before (or an edit made during the take).
+     */
+    const keep = (pattern: string, played: readonly Note[]) =>
+      played.length === 0
+        ? Effect.void
+        : Effect.tryPromise(() =>
+            current.commit(
+              (tx) =>
+                applySongEdit(tx, current.id, (song) =>
+                  Effect.gen(function* () {
+                    const p = yield* findPattern(song, pattern);
+                    yield* writeNotes(song, pattern, overdub(p.notes, played), 'replace');
+                    return '';
+                  }),
+                ),
+              context,
+            ),
+          ).pipe(
+            Effect.tap(() => Effect.sync(() => handEdited.add(pattern))),
+            Effect.asVoid,
+            Effect.catch(fail),
+          );
+    // Subscribed now, while the studio is built, so no take event can be published before anyone listens.
+    const recordEvents = yield* player.subscribeRecords;
+    yield* Effect.forever(
+      Effect.flatMap(PubSub.take(recordEvents), (e) =>
+        Effect.gen(function* () {
+          const t = takes.get(e.take);
+          if (!t) return;
+          if (e.type === 'take') {
+            t.take.add(e.data, e.beat);
+            // You hear the synth slot on the keyboard's channel; the take plays back on the track's. Say so if they differ.
+            const playedOn = (e.data[0] & 0x0f) + 1;
+            if (!t.warned && (e.data[0] & 0xf0) === 0x90 && (e.data[2] ?? 0) > 0 && playedOn !== t.channel) {
+              t.warned = true;
+              yield* notice(
+                'warning',
+                `You're playing on channel ${playedOn}, but ${t.pattern} plays back on ${t.track}, channel ${t.channel}: set the keyboard to channel ${t.channel} to hear while you play what the take will sound like.`,
+              );
+            }
+          }
+          else if (e.type === 'pass') {
+            const now = (yield* SubscriptionRef.get(view)).transport.recording;
+            if (e.take === currentTake) yield* setRecording({ pattern: t.pattern, countingIn: false, pass: (now?.countingIn ? 0 : (now?.pass ?? 0)) + 1 });
+            const played = t.take.collect();
+            t.kept += played.length;
+            yield* keep(t.pattern, played);
+          } else {
+            takes.delete(e.take);
+            if (e.take === currentTake) yield* setRecording(null);
+            const played = t.take.finish(e.beat);
+            t.kept += played.length;
+            yield* keep(t.pattern, played);
+            // Always say how a take ended, so it's clear whether anything was captured.
+            yield* notice(
+              t.kept ? 'info' : 'warning',
+              t.kept
+                ? `Recording into ${t.pattern} stopped: kept ${t.kept} note${t.kept === 1 ? '' : 's'}.`
+                : `Recording into ${t.pattern} stopped with nothing played${e.beat < 0 ? ' (it ended during the count-in)' : ''}.`,
+            );
+          }
+        }),
+      ),
+    ).pipe(Effect.forkScoped);
+
+    // Quitting mid-take: stop it and give its end a moment to be saved, before the Harness closes.
+    yield* Effect.addFinalizer(() =>
+      Effect.gen(function* () {
+        if (!takes.size) return;
+        yield* player.stop;
+        for (let i = 0; i < 25 && takes.size; i++) yield* Effect.sleep('20 millis');
+      }),
+    );
+
+    const record = (ref: string, quantize?: number) =>
+      Effect.gen(function* () {
+        const { song, transport } = yield* SubscriptionRef.get(view);
+        const lower = ref.trim().toLowerCase();
+        const pattern = song.patterns.find((p) => p.id === ref.trim()) ?? song.patterns.find((p) => p.name.toLowerCase() === lower);
+        if (!pattern) return `No pattern "${ref}"; patterns: ${song.patterns.map((p) => `${p.id} (${p.name})`).join(', ') || 'none yet'}.`;
+        if (recordingInto() === pattern.id) return `Already recording into ${pattern.id}: keep playing. /stop ends the take.`;
+        // A take already going ends as this one starts (the clock thread reports it), keeping what it has.
+        const bar = beatsPerBar(song);
+        const countIn = Math.min(bar, pattern.lengthBeats);
+        currentTake += 1;
+        // The track the pattern plays back on, as renderPattern picks it.
+        const track = song.tracks.find((t) => t.number === pattern.track) ?? song.tracks.find((t) => t.clips.some((c) => c.pattern === pattern.id));
+        takes.set(currentTake, {
+          pattern: pattern.id,
+          take: new Take({ length: pattern.lengthBeats, quantize }),
+          channel: track?.channel ?? 1,
+          track: track ? `track ${track.number} (${track.name})` : 'the default output',
+          warned: false,
+          kept: 0,
+        });
+        yield* update({ transport: { ...transport, range: null, pattern: pattern.id, recording: { pattern: pattern.id, countingIn: true, pass: 0 } } });
+        yield* player.load(renderPattern(song, pattern.id, defaultPort(song)), true);
+        yield* player.play(song.bpm, pattern.lengthBeats - countIn, currentTake);
+        const inputs = transport.inputs.length ? `from ${transport.inputs.join(', ')}` : 'but no keyboard is connected';
+        return `Recording into ${pattern.id} "${pattern.name}" ${inputs}: ${countIn === bar ? 'a bar' : `${countIn} beats`} of count-in, then each pass adds what you play${quantize ? `, snapped to ${quantize === 0.25 ? '16ths' : quantize === 0.5 ? '8ths' : `${quantize} beats`}` : ''}. /stop ends it.${yield* unheard(song, pattern.id)}`;
+      });
 
     const api: StudioApi = {
       view,
@@ -440,19 +615,30 @@ const make = (which: Which) =>
           Effect.catch(fail),
         ),
       play: (range) => play(range).pipe(Effect.tap((text) => notice('info', text))),
-      setPatternNotes: (id, notes) =>
-        Effect.tryPromise(() =>
-          current.commit(
-            (tx) =>
-              applySongEdit(tx, current.id, (song) =>
-                Effect.as(writeNotes(song, id, notes.map((n) => ({ ...n })), 'replace'), ''),
+      setPatternNotes: savePatternNotes,
+      record: (ref, quantize) => record(ref, quantize).pipe(Effect.tap((text) => notice('info', text))),
+      recordNew: (options) =>
+        Effect.gen(function* () {
+          const { song } = yield* SubscriptionRef.get(view);
+          const track = options.track ?? [...song.tracks].sort((a, b) => a.number - b.number)[0]?.number;
+          const takes = song.patterns.filter((p) => /^take \d+$/.test(p.name)).map((p) => Number(p.name.slice(5)));
+          const name = options.name?.trim() || `take ${Math.max(0, ...takes) + 1}`;
+          // The empty pattern, made like any other edit; its id comes back from the commit.
+          const id = yield* Effect.tryPromise({
+            try: () =>
+              current.commit(
+                (tx) =>
+                  applySongEdit(tx, current.id, (s) =>
+                    Effect.map(createPattern(s, { name, lengthBeats: (options.bars ?? 1) * beatsPerBar(s), notes: [], track }), (p) => p.id),
+                  ),
+                context,
               ),
-            context,
-          ),
-        ).pipe(
-          Effect.tap(() => Effect.sync(() => handEdited.add(id))),
-          Effect.asVoid,
-          Effect.catch(fail),
+            catch: (e) => (e instanceof Error ? e : new Error(String(e))),
+          });
+          return yield* record(id, options.quantize);
+        }).pipe(
+          Effect.catch((e) => Effect.succeed(`Couldn't make the pattern: ${e.message}.`)),
+          Effect.tap((text) => notice(text.startsWith("Couldn't") ? 'warning' : 'info', text)),
         ),
       playPattern: (ref, from) => playPattern(ref, from).pipe(Effect.tap((text) => notice('info', text))),
       stop: player.stop.pipe(Effect.as('Stopped.')),

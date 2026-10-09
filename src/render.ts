@@ -24,6 +24,7 @@ export interface RenderEvent {
   readonly duration?: number;
 }
 
+
 export interface Range {
   /** First bar, from 1. */
   readonly fromBar: number;

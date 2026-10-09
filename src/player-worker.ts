@@ -8,6 +8,12 @@
 // found and reconnected. Time advances against an absolute clock
 // (performance.now), so scheduling error never accumulates; the loop sleeps in
 // 1 ms slices with Atomics.wait and is woken early when the main thread posts.
+//
+// While recording, it also times what a keyboard plays: the input thread
+// (midi-in-worker.ts) sends each message with the moment it arrived, and this
+// thread, which knows where the loop was at that moment, turns it into beats
+// since the count-in ended. ark-tui only listens: the keyboard plays the synth
+// directly, so nothing sounds twice.
 
 import { parentPort, receiveMessageOnPort, workerData } from 'node:worker_threads';
 import { Output } from '@julusian/midi';
@@ -16,8 +22,13 @@ import type { RenderEvent } from './render.ts';
 export type ToWorker =
   | { type: 'outputs'; wants: readonly string[] }
   | { type: 'load'; events: readonly RenderEvent[]; length: number; loop: boolean }
-  /** Start at `from` beats into what is loaded (0: the beginning). */
-  | { type: 'play'; bpm: number; from?: number }
+  /**
+   * Start at `from` beats into what is loaded (0: the beginning). With
+   * `record` (a take's number, echoed on its events), what the keyboard plays
+   * is captured from the first time the loop comes round to its start: the
+   * beats before that are the count-in.
+   */
+  | { type: 'play'; bpm: number; from?: number; record?: number }
   | { type: 'stop' }
   | { type: 'bpm'; bpm: number }
   | { type: 'panic' }
@@ -28,10 +39,24 @@ export type FromWorker =
   | { type: 'ended' }
   /** Every MIDI output on the system, and the port each wanted name is connected to. */
   | { type: 'ports'; ports: string[]; connected: Record<string, string | null> }
-  | { type: 'error'; message: string };
+  | { type: 'error'; message: string }
+  /** While recording: a keyboard message, at `beat` beats since the count-in ended. */
+  | { type: 'take'; take: number; data: number[]; beat: number }
+  /** While recording: the loop came round again (the count-in ending is the first). */
+  | { type: 'pass'; take: number }
+  /** Recording stopped, `beat` beats after the count-in ended. */
+  | { type: 'take-end'; take: number; beat: number };
+
+/** What the input thread sends: a keyboard message and when it arrived, as epoch milliseconds. */
+export interface KeyMessage {
+  readonly data: number[];
+  readonly at: number;
+}
 
 const port = parentPort!;
 const wake = new Int32Array(workerData.wake as SharedArrayBuffer);
+/** From the input thread. */
+const keys = workerData.keys as MessagePort | undefined;
 
 interface Out {
   output: Output | null;
@@ -55,6 +80,9 @@ let pos = 0; // timeline position matching lastAbs
 let idx = 0; // next event to dispatch
 let lastPositionPost = 0;
 let lastScan = 0;
+
+/** While recording: the absolute beat where capture starts (the count-in's end). */
+let capture: { startAbs: number; take: number } | null = null;
 
 /** Sounding notes: "output:channel:note" → absolute beat of their note-off. */
 const sounding = new Map<string, { off: number; out: string; channel: number; note: number }>();
@@ -143,13 +171,17 @@ function releaseAll() {
 
 // ---------------------------------------------------------------- transport
 
-function start(newBpm: number, from = 0) {
+function start(newBpm: number, from = 0, record?: number) {
+  // A take still going ends here, keeping what it has.
+  if (capture && playing) post({ type: 'take-end', take: capture.take, beat: absNow() - capture.startAbs });
   releaseAll();
   bpm = newBpm;
   anchorTime = performance.now();
   anchorAbs = 0;
   lastAbs = 0;
   pos = Math.max(0, Math.min(from, length));
+  // Capture starts where the loop first comes back to its start.
+  capture = record === undefined ? null : { startAbs: length - pos || length, take: record };
   idx = lowerBound(pos);
   // Starting part way: the program changes and controllers before that point set up the sound first.
   for (let i = 0; i < idx; i++) if ((events[i].data[0] & 0xf0) !== 0x90) send(events[i].out, events[i].data);
@@ -158,6 +190,10 @@ function start(newBpm: number, from = 0) {
 
 function stop() {
   if (!playing) return;
+  if (capture) {
+    post({ type: 'take-end', take: capture.take, beat: absNow() - capture.startAbs });
+    capture = null;
+  }
   playing = false;
   releaseAll();
   post({ type: 'position', beat: pos, playing: false });
@@ -185,6 +221,7 @@ function tick(now: number) {
       if (loop && length > 0) {
         pos = 0;
         idx = 0;
+        if (capture) post({ type: 'pass', take: capture.take });
       } else {
         lastAbs = abs;
         releaseDue(abs);
@@ -244,7 +281,7 @@ function handle(msg: ToWorker) {
       idx = lowerBound(pos);
       break;
     case 'play':
-      start(msg.bpm, msg.from);
+      start(msg.bpm, msg.from, msg.record);
       break;
     case 'stop':
       stop();
@@ -272,9 +309,19 @@ function handle(msg: ToWorker) {
   }
 }
 
+/** A keyboard message: while recording, when it was played, in beats since the count-in ended. */
+function onKey(key: KeyMessage) {
+  if (!capture || !playing) return;
+  const beat = absNow(key.at - performance.timeOrigin) - capture.startAbs;
+  // Played during the count-in, well before the downbeat: not part of the take.
+  if (beat < -0.5) return;
+  post({ type: 'take', take: capture.take, data: key.data, beat });
+}
+
 for (;;) {
   let msg;
   while ((msg = receiveMessageOnPort(port))) handle(msg.message as ToWorker);
+  if (keys) while ((msg = receiveMessageOnPort(keys))) onKey(msg.message as KeyMessage);
   const now = performance.now();
   if (playing) tick(now);
   else if (now - lastScan > 2000) {

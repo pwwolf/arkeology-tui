@@ -123,6 +123,40 @@ you can add one the pattern doesn't use yet. Your edits are saved with the song
 as you make them, and your next message tells the agent which patterns you
 edited by hand, so it keeps them.
 
+## Recording from a MIDI keyboard
+
+Plug in a keyboard: ark-tui listens to every MIDI input within a couple of
+seconds (`/inputs` lists them). It only listens. The keyboard plays your synth
+directly, as it did before, so nothing sounds twice; the keyboard's MIDI
+channel decides which synth slot you hear. The Arkeology Synth connects to
+keyboards when it starts (or from its `p` screen), so a keyboard plugged in
+later is recorded but not heard until you connect it there.
+
+The take plays back on the pattern's track, so set the keyboard to that
+track's channel to hear while you play what you'll get; ark-tui warns once
+when they differ.
+
+`/record p3` loops the pattern on its track's sound, counts in a bar (watch
+the metronome), then records what you play. `/record new` records into a new,
+empty pattern instead: `/record new 2 bars track 3 "riff"` sets its length,
+track and name (by default a bar on the first track, called "take 1", "take
+2"...); `/record` alone lists the patterns with "+ New pattern" first. Each pass adds to what's there,
+and `/stop` ends it, keeping notes still held. `/record p3 q16` snaps starts to
+16ths (`q8`, `q4` too); without it, timing is kept as played. In the pattern
+editor, `r` records into the pattern you're editing, and the notes appear on
+the grid after each pass; `u` afterwards undoes the whole take.
+
+A take runs until you stop it: playing the pattern you're recording (enter in
+its view, `p` in the editor) leaves it going, and the agent can't start
+playback while you record. Starting other playback, or `/stop`, ends it, and
+ark-tui says how many notes it kept.
+
+It handles what keyboards send: velocity-0 note-offs, the sustain pedal
+(released notes last until the pedal lifts), notes held across the loop's end,
+and downbeats hit a little early. Program changes from the keyboard are
+ignored. Your next message tells the agent the pattern was played in, so you
+can ask it to tidy the timing, harmonize what you played, or build around it.
+
 ## Playing
 
 | Command | |
@@ -131,6 +165,9 @@ edited by hand, so it keeps them.
 | `/play 5` · `/play 5-8` | from bar 5 · bars 5 to 8 |
 | `/play p3` | loop pattern p3 on its own, on its track's sound |
 | `/edit p3` | edit a pattern by hand on a grid |
+| `/record p3` · `/record p3 q16` | record from a MIDI keyboard into p3 · snapped to 16ths |
+| `/record new 2 bars track 3` | record into a new, empty pattern on track 3 |
+| `/inputs` | the MIDI keyboards listened to |
 | `/patterns` · `/patterns bass` | every pattern (type to narrow): where it plays; pick one to see its notes |
 | `/loop` · `/loop 5-8` | the same, repeating until `/stop` |
 | `/stop` | stop |
@@ -247,6 +284,8 @@ TypeScript run directly by Node (type stripping), written with
 | `src/models.ts` | the models the agent can use, as a service |
 | `src/reasoning.ts` | drops earlier turns' encrypted reasoning before each request |
 | `src/player.ts`, `src/player-worker.ts` | `Player` service and the MIDI clock thread |
+| `src/midi-in-worker.ts` | the MIDI input thread: listens to keyboards for recording |
+| `src/recorder.ts` | a take: what was played, turned into notes |
 | `src/tui.ts` | the terminal UI (pi-tui) |
 | `src/main.ts` | command line (`effect/cli`) |
 
@@ -272,5 +311,5 @@ changed nothing.
 ## Not done yet
 
 - No note effects (humanize, swing, echo).
-- No MIDI input (recording, MIDI learn) and no MIDI clock out to sync devices.
+- No MIDI clock out to sync devices.
 - No switching sessions without restarting.

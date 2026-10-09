@@ -1,7 +1,8 @@
 // The main thread's handle on the MIDI clock thread.
 
-import { Worker } from 'node:worker_threads';
-import { Context, Effect, Layer, PubSub, Stream, SubscriptionRef } from 'effect';
+import { MessageChannel, Worker } from 'node:worker_threads';
+import { Context, Effect, Layer, PubSub, type Scope, Stream, SubscriptionRef } from 'effect';
+import type { FromInput, ToInput } from './midi-in-worker.ts';
 import type { FromWorker, ToWorker } from './player-worker.ts';
 import type { Rendered } from './render.ts';
 
@@ -13,7 +14,15 @@ export interface PlayerState {
   readonly ports: readonly string[];
   /** For each output asked for by part of its name ("microfreak"), the port it is connected to, or null. */
   readonly connected: Readonly<Record<string, string | null>>;
+  /** The MIDI inputs (keyboards, controllers) listened to, for recording. */
+  readonly inputs: readonly string[];
 }
+
+/** While recording: what the clock thread reports, in beats since the count-in ended. */
+export type RecordEvent =
+  | { readonly type: 'take'; readonly take: number; readonly data: readonly number[]; readonly beat: number }
+  | { readonly type: 'pass'; readonly take: number }
+  | { readonly type: 'take-end'; readonly take: number; readonly beat: number };
 
 export interface PlayerApi {
   readonly state: SubscriptionRef.SubscriptionRef<PlayerState>;
@@ -25,8 +34,15 @@ export interface PlayerApi {
   readonly scan: Effect.Effect<PlayerState>;
   /** Replace what plays. While playing, it continues from the same position. */
   readonly load: (rendered: Rendered, loop: boolean) => Effect.Effect<void>;
-  /** Play what is loaded, from `from` beats in (default the beginning). */
-  readonly play: (bpm: number, from?: number) => Effect.Effect<void>;
+  /** Play what is loaded, from `from` beats in (default the beginning); with `record` (a take number), capture the keyboard after the count-in. */
+  readonly play: (bpm: number, from?: number, record?: number) => Effect.Effect<void>;
+  /**
+   * Recording events from now on, for the life of the scope. Subscribing is
+   * immediate, so nothing published after this returns is missed.
+   */
+  readonly subscribeRecords: Effect.Effect<PubSub.Subscription<RecordEvent>, never, Scope.Scope>;
+  /** Don't listen to inputs whose name contains any of these (ark-tui's own outputs). */
+  readonly excludeInputs: (names: readonly string[]) => Effect.Effect<void>;
   readonly setBpm: (bpm: number) => Effect.Effect<void>;
   readonly stop: Effect.Effect<void>;
 }
@@ -35,7 +51,8 @@ export class Player extends Context.Service<Player, PlayerApi>()('ark/Player') {
   static readonly layer = Layer.effect(
     Player,
     Effect.gen(function* () {
-      const state = yield* SubscriptionRef.make<PlayerState>({ playing: false, beat: 0, ports: [], connected: {} });
+      const state = yield* SubscriptionRef.make<PlayerState>({ playing: false, beat: 0, ports: [], connected: {}, inputs: [] });
+      const records = yield* PubSub.unbounded<RecordEvent>();
       /** Bumped by every port report, so a scan can wait for the next one. */
       const reports = yield* PubSub.unbounded<void>();
       const errors = yield* PubSub.unbounded<string>();
@@ -43,9 +60,14 @@ export class Player extends Context.Service<Player, PlayerApi>()('ark/Player') {
       const wakeBuffer = new SharedArrayBuffer(4);
       const wake = new Int32Array(wakeBuffer);
 
+      // The input thread hands keyboard messages straight to the clock thread.
+      const channel = new MessageChannel();
       const worker = yield* Effect.acquireRelease(
         Effect.sync(() => {
-          const w = new Worker(new URL('./player-worker.ts', import.meta.url), { workerData: { wake: wakeBuffer } });
+          const w = new Worker(new URL('./player-worker.ts', import.meta.url), {
+            workerData: { wake: wakeBuffer, keys: channel.port1 },
+            transferList: [channel.port1],
+          });
           // The clock loop never yields to the event loop, so it must not keep the process alive.
           w.unref();
           return w;
@@ -76,8 +98,36 @@ export class Player extends Context.Service<Player, PlayerApi>()('ark/Player') {
           );
         }
         else if (m.type === 'error') run(PubSub.publish(errors, m.message));
+        else run(PubSub.publish(records, m));
       });
       worker.on('error', (e: Error) => run(PubSub.publish(errors, `the MIDI thread crashed: ${e.message}`)));
+
+      // Released before the clock thread (finalizers run in reverse): its ports close first.
+      const input = yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          const w = new Worker(new URL('./midi-in-worker.ts', import.meta.url), {
+            workerData: { wake: wakeBuffer, keys: channel.port2 },
+            transferList: [channel.port2],
+          });
+          w.unref();
+          w.on('message', (m: FromInput) => {
+            if (m.type === 'inputs') run(SubscriptionRef.update(state, (s) => ({ ...s, inputs: m.names })));
+            else if (m.type === 'error') run(PubSub.publish(errors, m.message));
+          });
+          w.on('error', (e: Error) => run(PubSub.publish(errors, `the MIDI input thread crashed: ${e.message}`)));
+          return w;
+        }),
+        (w) =>
+          Effect.gen(function* () {
+            // Close its ports and wait for that: a MIDI callback into a dying thread crashes.
+            yield* Effect.callback<void>((resume) => {
+              const done = (m: FromInput) => m.type === 'closed' && resume(Effect.void);
+              w.on('message', done);
+              w.postMessage({ type: 'close' } satisfies ToInput);
+            }).pipe(Effect.timeout('1 second'), Effect.ignore);
+            yield* Effect.promise(() => w.terminate());
+          }),
+      );
 
       const api: PlayerApi = {
         state,
@@ -93,8 +143,12 @@ export class Player extends Context.Service<Player, PlayerApi>()('ark/Player') {
           }),
         ),
         load: (rendered, loop) => send({ type: 'load', events: rendered.events, length: rendered.length, loop }),
-        play: (bpm, from = 0) =>
-          SubscriptionRef.update(state, (s) => ({ ...s, playing: true, beat: from })).pipe(Effect.andThen(send({ type: 'play', bpm, from }))),
+        play: (bpm, from = 0, record) =>
+          SubscriptionRef.update(state, (s) => ({ ...s, playing: true, beat: from })).pipe(
+            Effect.andThen(send({ type: 'play', bpm, from, ...(record === undefined ? {} : { record }) })),
+          ),
+        subscribeRecords: PubSub.subscribe(records),
+        excludeInputs: (names) => Effect.sync(() => input.postMessage({ type: 'exclude', names } satisfies ToInput)),
         setBpm: (bpm) => send({ type: 'bpm', bpm }),
         stop: send({ type: 'stop' }).pipe(Effect.andThen(SubscriptionRef.update(state, (s) => ({ ...s, playing: false })))),
       };

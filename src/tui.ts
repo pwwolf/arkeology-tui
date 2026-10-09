@@ -56,6 +56,7 @@ import {
 } from './editor.ts';
 import { drumName } from './gm.ts';
 import { patternSummary, roll } from './patternview.ts';
+import { parseRecordArgs } from './recorder.ts';
 import { beatsPerBar, isDrumPattern, type Note, pitchName, type SongDraft, songBars } from './song.ts';
 import { AppConfig } from './config.ts';
 import { PromptHistory } from './history.ts';
@@ -529,6 +530,8 @@ class PatternPanel implements Component, Focusable {
 // ---------------------------------------------------------------- the pattern editor
 
 interface EditorActions {
+  /** Record what the keyboard plays into the pattern. */
+  record(id: string): void;
   save(id: string, notes: readonly Note[]): void;
   /** Loop the pattern from `from` beats in. */
   play(id: string, from: number): void;
@@ -668,6 +671,13 @@ class PatternEditor implements Component, Focusable {
       return t?.playing && t.pattern === this.id ? this.#actions.stop() : this.#actions.play(this.id, 0);
     }
     if (data === 'p') return this.#actions.play(this.id, c.step * g.stepBeats);
+    if (data === 'r') {
+      // The pattern before the take: u brings it back, undoing the whole take.
+      this.#undo.push(notes.map((n) => ({ ...n })));
+      this.#redo = [];
+      this.#status = 'recording: u afterwards undoes the take';
+      return this.#actions.record(this.id);
+    }
     if (data === 'u') return this.#history(this.#undo, this.#redo, 'undo');
     if (data === 'U') return this.#history(this.#redo, this.#undo, 'redo');
   }
@@ -751,7 +761,7 @@ class PatternEditor implements Component, Focusable {
       }).join('');
       lines.push(`${isCursorRow ? yellow(label) : gray(label)} ${cells}`);
     }
-    lines.push(gray('arrows move · enter add/remove · shift+arrows move note · [ ] length · - + velocity · , . grid · space play/stop · p play from cursor · u/U undo/redo · esc'));
+    lines.push(gray('arrows move · enter add/remove · shift+arrows move note · [ ] length · - + velocity · , . grid · space play/stop · p from cursor · r record · u/U undo/redo · esc'));
     return lines.map((l) => truncateToWidth(l, width));
   }
 
@@ -777,6 +787,8 @@ interface Handlers {
   patterns(filter: string): void;
   rename(title: string): void;
   edit(ref: string): void;
+  record(arg: string): void;
+  inputs(): void;
   playPattern(ref: string): void;
   error(text: string): void;
   exit(): void;
@@ -829,6 +841,8 @@ class ComposerTui {
       if (command === '/patterns') return handlers.patterns(arg);
       if (command === '/name') return handlers.rename(arg);
       if (command === '/edit') return handlers.edit(arg);
+      if (command === '/record') return handlers.record(arg);
+      if (command === '/inputs') return handlers.inputs();
       if (command === '/play' || command === '/loop') {
         const range = parseRange(arg, command === '/loop');
         return typeof range === 'string' ? handlers.error(range) : handlers.play(range);
@@ -943,6 +957,8 @@ class ComposerTui {
       { name: 'fork', description: 'Try something in a copy of this version', argumentHint: '[name]' },
       { name: 'versions', description: 'See every version and switch between them' },
       { name: 'mcp', description: "Reconnect the apps in mcp.json (e.g. a synth) whose tools the agent uses" },
+      { name: 'record', description: 'Record what you play on a MIDI keyboard into a pattern, or a new one (q16 snaps to 16ths)', argumentHint: '[p3 | new [2 bars] [track 3] [name]] [q16]' },
+      { name: 'inputs', description: 'The MIDI keyboards listened to for recording' },
       { name: 'edit', description: 'Edit a pattern by hand on a grid', argumentHint: '[p3]' },
       { name: 'name', description: 'Name this session, for --resume and --session', argumentHint: '<name>' },
       { name: 'quit', description: 'Quit; your session is saved' },
@@ -1000,7 +1016,10 @@ class ComposerTui {
         : live.run
           ? 'Composing…'
           : '';
-    const playing = transport.playing && transport.pattern
+    const rec = transport.recording;
+    const playing = rec
+      ? red(bold(`● REC ${rec.pattern}`)) + red(rec.countingIn ? ' · counting in' : ` · pass ${rec.pass}`) + gray(' · /stop')
+      : transport.playing && transport.pattern
       ? green(`▶ ${transport.pattern} on its own ${gray('· /stop')}`)
       : transport.playing
       ? green(`▶ bar ${this.#song.playingBar}${transport.range?.loop ? ' (looping)' : ''} ${gray(`→ ${outputsSummary(view)} · /stop`)}`)
@@ -1120,6 +1139,10 @@ export const runTui = Effect.gen(function* () {
     let started = false;
     const editor = new PatternEditor(id, () => tui.latest, {
       save: (p, notes) => run(studio.setPatternNotes(p, notes)),
+      record: (p) => {
+        started = true;
+        run(studio.record(p));
+      },
       play: (p, from) => {
         started = true;
         run(studio.playPattern(p, from));
@@ -1203,6 +1226,34 @@ export const runTui = Effect.gen(function* () {
       });
     });
 
+  // "/record p3 q16": the pattern (picked from a list when not given) and an optional grid to snap to.
+  const pickRecord = (arg: string) =>
+    Effect.gen(function* () {
+      const args = parseRecordArgs(arg);
+      const { quantize } = args;
+      if (args.fresh) return void (yield* studio.recordNew(args));
+      if (args.ref) return void (yield* studio.record(args.ref, quantize));
+      const { song } = yield* SubscriptionRef.get(studio.view);
+      const NEW = '\u0000new';
+      yield* Effect.sync(() => {
+        let back = () => {};
+        const list = new FilterList(
+          'Record into which pattern? · type to narrow',
+          [
+            { value: NEW, label: '+ New pattern', description: `a bar on the first track; or /record new 2 bars track 3 "riff"` },
+            ...song.patterns.map((p) => ({ value: p.id, label: `${p.id} ${p.name}`, description: patternSummary(song, p) })),
+          ],
+          '',
+          (id) => {
+            back();
+            run(id === NEW ? studio.recordNew({ ...(quantize ? { quantize } : {}) }) : studio.record(id, quantize));
+          },
+          () => back(),
+        );
+        back = tui.mount(list);
+      });
+    });
+
   // Every version as a tree; picking one switches to it.
   const pickVersion = Effect.gen(function* () {
     const versions = yield* studio.versions;
@@ -1236,6 +1287,18 @@ export const runTui = Effect.gen(function* () {
         patterns: (filter) => run(pickPattern(filter)),
         rename: (title) => run(studio.rename(title)),
         edit: (ref) => run(pickEdit(ref)),
+        record: (arg) => run(pickRecord(arg)),
+        inputs: () =>
+          run(
+            Effect.flatMap(SubscriptionRef.get(studio.view), ({ transport }) =>
+              studio.notify(
+                transport.inputs.length ? 'info' : 'warning',
+                transport.inputs.length
+                  ? `Listening to ${transport.inputs.join(', ')} for recording.`
+                  : 'No MIDI keyboard is connected. Plug one in: ark-tui picks it up within a couple of seconds.',
+              ),
+            ),
+          ),
         playPattern: (ref) => run(studio.playPattern(ref)),
         error: (text) => run(studio.notify('warning', text)),
         exit: () => run(Deferred.succeed(quit, undefined)),

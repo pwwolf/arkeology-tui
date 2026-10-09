@@ -551,7 +551,7 @@ export function makeComposer(transport?: Transport) {
  */
 export function songContext(song: SongDraft, handEdited: readonly string[] = []): string {
   const edited = handEdited.length
-    ? `\nThe user edited ${handEdited.join(', ')} by hand since your last turn; keep those changes unless asked to redo them.`
+    ? `\nThe user changed ${handEdited.join(', ')} by hand since your last turn (edited it, or played it in on a keyboard); keep those changes unless asked to redo them.`
     : '';
   return `${SONG_OPEN}\nThe song when this message was sent:\n${describeSong(song)}${edited}\n</song>`;
 }

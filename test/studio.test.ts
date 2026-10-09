@@ -9,11 +9,11 @@ import { NodeServices } from '@effect/platform-node';
 import { createModels } from '@earendil-works/pi-ai/models';
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from '@earendil-works/pi-ai/providers/faux';
 import type { LiveState } from '@earendil-works/pi-durable';
-import { Effect, Layer, Stream, SubscriptionRef } from 'effect';
+import { Effect, Layer, PubSub, Stream, SubscriptionRef } from 'effect';
 import { AppConfig } from '../src/config.ts';
 import { McpServers } from '../src/mcp.ts';
 import { Models } from '../src/models.ts';
-import { Player } from '../src/player.ts';
+import { Player, type PlayerApi, type PlayerState, type RecordEvent } from '../src/player.ts';
 import { Sessions } from '../src/sessions.ts';
 import { resolve } from '../src/catalog.ts';
 import { Studio, type StudioView } from '../src/studio.ts';
@@ -157,11 +157,126 @@ test('a hand edit is saved like any other, and the next message tells the agent'
           const m = v.conversation.entries.findLast((e) => e.kind === 'pi.user')?.model?.[0];
           return m?.role === 'user' && typeof m.content !== 'string' ? m.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n') : '';
         };
-        assert.match(said(yield* SubscriptionRef.get(studio.view)), /The user edited p1 by hand since your last turn/);
+        assert.match(said(yield* SubscriptionRef.get(studio.view)), /The user changed p1 by hand since your last turn/);
         // Only once: the message after that doesn't repeat it.
         yield* turn(studio, 'thanks', []);
-        assert.doesNotMatch(said(yield* SubscriptionRef.get(studio.view)), /edited p1 by hand/);
+        assert.doesNotMatch(said(yield* SubscriptionRef.get(studio.view)), /changed p1 by hand/);
       }),
     { kind: 'new', name: 'hand edits' },
+  );
+});
+
+/** A stand-in player: remembers the take Studio starts, and lets a test push recording events. */
+function fakePlayer(name: string) {
+  const events = Effect.runSync(PubSub.unbounded<RecordEvent>());
+  const fake = { take: undefined as number | undefined };
+  const state = Effect.runSync(SubscriptionRef.make<PlayerState>({ playing: false, beat: 0, ports: [], connected: {}, inputs: ['test keys'] }));
+  const player: PlayerApi = {
+    state,
+    errors: Stream.empty,
+    subscribeRecords: PubSub.subscribe(events),
+    setOutputs: () => Effect.void,
+    excludeInputs: () => Effect.void,
+    scan: SubscriptionRef.get(state),
+    load: () => Effect.void,
+    play: (_bpm, _from, record) => Effect.sync(() => void (fake.take = record)),
+    setBpm: () => Effect.void,
+    stop: Effect.void,
+  };
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const layer = Studio.layer({ kind: 'new', name }).pipe(
+    Layer.provide([Sessions.layer, McpServers.layer, Layer.succeed(Models, models), Layer.succeed(Player, player)]),
+    Layer.provide(Layer.succeed(AppConfig, config())),
+    Layer.provide(NodeServices.layer),
+  );
+  const push = (e: RecordEvent) => PubSub.publish(events, e);
+  return { layer, fake, push };
+}
+
+test('recording: a pass and the take-end back to back both keep their notes', async () => {
+  const { layer, fake, push } = fakePlayer('recording race');
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const studio = yield* Studio;
+      yield* turn(studio, 'a pattern to play into', [['create_pattern', { name: 'riff', lengthBeats: 4, notes: [] }]]);
+      yield* studio.record('p1');
+      const n = fake.take!;
+      // Count-in over; pass 1 plays C4; the loop comes round; E4; stop at once.
+      yield* push({ type: 'pass', take: n });
+      yield* push({ type: 'take', take: n, data: [0x90, 60, 100], beat: 0.5 });
+      yield* push({ type: 'take', take: n, data: [0x80, 60, 0], beat: 1 });
+      yield* push({ type: 'pass', take: n });
+      yield* push({ type: 'take', take: n, data: [0x90, 64, 100], beat: 5 });
+      yield* push({ type: 'take-end', take: n, beat: 5.5 });
+      const pitches = () => SubscriptionRef.get(studio.view).pipe(Effect.map((v) => v.song.patterns[0].notes.map((x) => x.pitch).sort()));
+      for (let i = 0; i < 100 && (yield* pitches()).length < 2; i++) yield* Effect.sleep('20 millis');
+      // Let any late save land, then check nothing was overwritten.
+      yield* Effect.sleep('200 millis');
+      assert.deepEqual(yield* pitches(), [60, 64]);
+      assert.equal((yield* SubscriptionRef.get(studio.view)).transport.recording, null);
+      // Played on channel 2 while the pattern plays back on channel 1: one warning, not one per note.
+      yield* studio.record('p1');
+      const m = fake.take!;
+      yield* push({ type: 'pass', take: m });
+      for (const beat of [0.25, 0.75]) yield* push({ type: 'take', take: m, data: [0x91, 67, 90], beat });
+      yield* push({ type: 'take-end', take: m, beat: 1 });
+      yield* Effect.sleep('200 millis');
+      const warnings = (yield* SubscriptionRef.get(studio.view)).notices.filter((x) => /playing on channel 2/.test(x.text));
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0].text, /set the keyboard to channel 1/);
+    }).pipe(Effect.scoped, Effect.provide(layer)),
+  );
+});
+
+test('recording into a new pattern: made on the track, then recorded into', async () => {
+  const { layer, fake, push } = fakePlayer('record new');
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const studio = yield* Studio;
+      yield* turn(studio, 'a bass track', [['set_track', { track: 2, program: 33 }]]);
+      assert.match(yield* studio.recordNew({ bars: 2, track: 2 }), /^Recording into p1 "take 1"/);
+      const n = fake.take!;
+      yield* push({ type: 'pass', take: n });
+      yield* push({ type: 'take', take: n, data: [0x90, 40, 100], beat: 1 });
+      yield* push({ type: 'take-end', take: n, beat: 2 });
+      const pattern = () => SubscriptionRef.get(studio.view).pipe(Effect.map((v) => v.song.patterns[0]));
+      for (let i = 0; i < 100 && !(yield* pattern()).notes.length; i++) yield* Effect.sleep('20 millis');
+      const p = yield* pattern();
+      assert.deepEqual([p.name, p.lengthBeats, p.track, p.notes.map((x) => [x.pitch, x.start, x.duration])], ['take 1', 8, 2, [[40, 1, 1]]]);
+      // The next one is "take 2", on the first track by default.
+      assert.match(yield* studio.recordNew({}), /^Recording into p2 "take 2"/);
+      assert.equal((yield* SubscriptionRef.get(studio.view)).song.patterns[1].track, 2);
+      yield* push({ type: 'take-end', take: fake.take!, beat: 0 });
+      // A track that isn't there.
+      assert.match(yield* studio.recordNew({ track: 9 }), /^Couldn't make the pattern: there is no track 9/);
+    }).pipe(Effect.scoped, Effect.provide(layer)),
+  );
+});
+
+test('a running take is not ended by playing its pattern or by the agent', async () => {
+  const { layer, fake, push } = fakePlayer('take guard');
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const studio = yield* Studio;
+      yield* studio.recordNew({ name: 'organ chords' });
+      const n = fake.take!;
+      yield* push({ type: 'pass', take: n });
+      yield* push({ type: 'take', take: n, data: [0x90, 60, 100], beat: 0.25 });
+      // Playing the pattern being recorded (Enter in the pattern view, p in the editor) leaves the take running.
+      assert.equal(yield* studio.playPattern('p1'), 'Already recording into p1: keep playing. /stop ends the take.');
+      assert.equal(fake.take, n);
+      // The agent's play tool is refused while the user records.
+      yield* turn(studio, 'let me hear it', [['play', { pattern: 'p1' }]]);
+      const said = (yield* SubscriptionRef.get(studio.view)).conversation.entries.findLast((e) => e.kind === 'pi.tool-result')?.model?.[0];
+      assert.match(JSON.stringify(said), /The user is recording into p1/);
+      assert.equal(fake.take, n);
+      // The take ends when asked, saying what it kept.
+      yield* push({ type: 'take', take: n, data: [0x80, 60, 0], beat: 1 });
+      yield* push({ type: 'take-end', take: n, beat: 1.5 });
+      const ended = () => SubscriptionRef.get(studio.view).pipe(Effect.map((v) => v.notices.some((x) => x.text === 'Recording into p1 stopped: kept 1 note.')));
+      for (let i = 0; i < 100 && !(yield* ended()); i++) yield* Effect.sleep('20 millis');
+      assert.ok(yield* ended());
+    }).pipe(Effect.scoped, Effect.provide(layer)),
   );
 });
