@@ -146,13 +146,22 @@ and `/stop` ends it, keeping notes still held. `/record p3 q16` snaps starts to
 editor, `r` records into the pattern you're editing, and the notes appear on
 the grid after each pass; `u` afterwards undoes the whole take.
 
-While you record, a click plays on every beat (louder on each bar's first),
-from the count-in on: a rim, General MIDI drum note 37, on channel 10 of the
-track's output, so a drum sound listening there plays it. `/click` shows the
-setting; `/click off`, `/click always` (during ordinary playback too), `/click
-10 arkeology` (channel and output) and `/click track` change it, and it's saved
-with the song. The click goes out to your synth; ark-tui records only what
-comes in from the keyboard.
+While you record, a click plays through your computer's speakers on every
+beat, higher and louder on each bar's first, from the count-in on. The count-in
+is the click alone: the pattern comes in on the downbeat. The click is timed
+from the same clock as the MIDI, so it keeps time with your synth; if it sounds
+a little ahead or behind, `/click offset -10` moves it (milliseconds, negative
+is earlier). It isn't recorded: ark-tui records only what comes in from the
+keyboard.
+
+`/click` shows the setting; `/click off`, `/click always` (during ordinary
+playback too) and `/click record` change when it sounds. `/click midi` sends
+it to your synth instead, as a rim (General MIDI drum note 37) on channel 10 of
+the track's output, so a drum sound there plays it; `/click 10 arkeology` picks
+the channel and output, `/click speakers` goes back. It's saved with the song.
+The speakers open the first time a click plays (if they can't, the click goes
+over MIDI and ark-tui says so) and stay on the output that was the default
+then: headphones plugged in later don't get it until you restart.
 
 A take runs until you stop it: playing the pattern you're recording (enter in
 its view, `p` in the editor) leaves it going, and the agent can't start
@@ -176,7 +185,7 @@ can ask it to tidy the timing, harmonize what you played, or build around it.
 | `/record p3` · `/record p3 q16` | record from a MIDI keyboard into p3 · snapped to 16ths |
 | `/record new 2 bars track 3` | record into a new, empty pattern on track 3 |
 | `/inputs` | the MIDI keyboards listened to |
-| `/click` · `/click off` · `/click always` · `/click 10 arkeology` | the metronome click: show · off · during all playback · its channel and output |
+| `/click` · `/click off` · `/click always` · `/click offset -10` · `/click midi` · `/click 10 arkeology` | the metronome click: show · off · during all playback · move it (ms) · over MIDI instead of the speakers · its MIDI channel and output |
 | `/patterns` · `/patterns bass` | every pattern (type to narrow): where it plays; pick one to see its notes |
 | `/loop` · `/loop 5-8` | the same, repeating until `/stop` |
 | `/stop` | stop |

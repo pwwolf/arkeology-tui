@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { clickEvents, clickSettings, outputsOf, renderPattern, renderSong, soundsDuringCountIn, withClick } from '../src/render.ts';
+import { clickEvents, clickSettings, outputsOf, renderPattern, renderSong, soundsDuringCountIn, SPEAKERS, withClick } from '../src/render.ts';
 import { emptySong, type SongDraft } from '../src/song.ts';
 
 function song(): SongDraft {
@@ -109,7 +109,10 @@ test('the click: a rim on every beat, louder on the bar, mixed into a render in 
   const mixed = withClick(renderPattern(s, 'p1', 'synth'), clickEvents(s, 4, 'synth', 10));
   assert.equal(mixed.events[0].data[0], 0xc1, 'the program change still comes first');
   assert.ok(mixed.events.every((e, i) => i === 0 || e.beat >= mixed.events[i - 1].beat), 'in time order');
-  assert.deepEqual(clickSettings(s, 'synth'), { when: 'record', channel: 10, out: 'synth' });
+  // The speakers by default; MIDI when set so, or when the speakers can't play.
+  assert.deepEqual(clickSettings(s, 'synth'), { when: 'record', channel: 10, out: SPEAKERS, wanted: 'speakers', offset: 0 });
+  assert.equal(clickSettings(s, 'synth', false).out, 'synth');
+  assert.equal(clickSettings({ ...s, click: { when: 'record', to: 'midi', channel: 10, port: 'ark' } }, 'synth').out, 'ark');
 });
 
 test("during a recording's count-in only the click sounds; the pattern waits for the downbeat", () => {

@@ -14,11 +14,17 @@
 // thread, which knows where the loop was at that moment, turns it into beats
 // since the count-in ended. ark-tui only listens: the keyboard plays the synth
 // directly, so nothing sounds twice.
+//
+// The metronome can also sound through the computer's speakers: those clicks
+// go to the speaker thread (speaker-worker.ts) ahead of time, each with the
+// moment it should be heard, worked out from the same clock as the MIDI.
 
 import { parentPort, receiveMessageOnPort, workerData } from 'node:worker_threads';
 import { Output } from '@julusian/midi';
 import { soundsDuringCountIn } from './countin.ts';
 import type { RenderEvent } from './render.ts';
+import { clicksDue, SPEAKERS } from './schedule.ts';
+import type { SpeakerClick } from './speaker-worker.ts';
 
 export type ToWorker =
   | { type: 'outputs'; wants: readonly string[] }
@@ -58,6 +64,10 @@ const port = parentPort!;
 const wake = new Int32Array(workerData.wake as SharedArrayBuffer);
 /** From the input thread. */
 const keys = workerData.keys as MessagePort | undefined;
+/** To the speaker thread. */
+const speaker = workerData.speaker as MessagePort | undefined;
+/** Speaker clicks go out this far ahead, so the audio thread has them before they're due. */
+const LOOKAHEAD_MS = 150;
 
 interface Out {
   output: Output | null;
@@ -80,6 +90,9 @@ let lastAbs = 0; // absolute beat processed up to
 let pos = 0; // timeline position matching lastAbs
 let idx = 0; // next event to dispatch
 let lastPositionPost = 0;
+/** The speaker clicks in what is loaded, and the absolute beat they've been sent up to. */
+let speakerClicks: readonly RenderEvent[] = [];
+let clicksSentTo = 0;
 let lastScan = 0;
 
 /** While recording: the absolute beat where capture starts (the count-in's end). */
@@ -94,6 +107,27 @@ function post(msg: FromWorker) {
 
 function absNow(now = performance.now()): number {
   return anchorAbs + ((now - anchorTime) * bpm) / 60000;
+}
+
+// ---------------------------------------------------------------- the speaker click
+
+/** Send the speaker clicks due before the lookahead, each once, with when it should be heard (epoch ms). */
+function sendClicks(now: number) {
+  if (!speaker || !speakerClicks.length) return;
+  const from = Math.max(clicksSentTo, lastAbs);
+  const to = absNow(now + LOOKAHEAD_MS);
+  if (to <= from) return;
+  for (const due of clicksDue(speakerClicks, { lastAbs, pos, length, loop }, from, to, SPEAKERS)) {
+    const at = performance.timeOrigin + anchorTime + ((due.abs - anchorAbs) * 60000) / bpm;
+    speaker.postMessage({ type: 'click', at, accent: due.accent } satisfies SpeakerClick);
+  }
+  clicksSentTo = to;
+}
+
+/** Drop clicks sent but not yet heard: playback stopped, restarted or changed tempo. */
+function clearClicks() {
+  if (speaker && speakerClicks.length) speaker.postMessage({ type: 'clear' } satisfies SpeakerClick);
+  clicksSentTo = lastAbs;
 }
 
 // ---------------------------------------------------------------- the port
@@ -177,9 +211,11 @@ function start(newBpm: number, from = 0, record?: number) {
   if (capture && playing) post({ type: 'take-end', take: capture.take, beat: absNow() - capture.startAbs });
   releaseAll();
   bpm = newBpm;
-  anchorTime = performance.now();
+  // With a speaker click, start a moment from now, so the first click is sent ahead like the rest.
+  anchorTime = performance.now() + (speaker && speakerClicks.length ? LOOKAHEAD_MS : 0);
   anchorAbs = 0;
   lastAbs = 0;
+  clearClicks();
   pos = Math.max(0, Math.min(from, length));
   // Capture starts where the loop first comes back to its start.
   capture = record === undefined ? null : { startAbs: length - pos || length, take: record };
@@ -197,11 +233,14 @@ function stop() {
   }
   playing = false;
   releaseAll();
+  clearClicks();
   post({ type: 'position', beat: pos, playing: false });
 }
 
 function tick(now: number) {
   const abs = absNow(now);
+  // Before the start (it was set a moment ahead): nothing to play yet.
+  if (abs < lastAbs) return;
   let delta = abs - lastAbs;
   let windowAbs = lastAbs;
 
@@ -214,6 +253,8 @@ function tick(now: number) {
       const at = windowAbs + (e.beat - pos);
       // A recording's count-in: the click counts you in, the pattern waits for the downbeat.
       if (!soundsDuringCountIn(e, at, capture?.startAbs)) continue;
+      // Speaker clicks went to the speaker thread ahead of time.
+      if (e.out === SPEAKERS) continue;
       if ((e.data[0] & 0xf0) === 0x90) noteOn(e, at);
       else send(e.out, e.data);
     }
@@ -280,6 +321,8 @@ function handle(msg: ToWorker) {
       events = msg.events;
       length = msg.length;
       loop = msg.loop;
+      // Clicks already sent stay; the next are sent from the new render.
+      speakerClicks = events.filter((e) => e.click && e.out === SPEAKERS);
       if (playing && pos > length) pos = loop && length > 0 ? pos % length : length;
       idx = lowerBound(pos);
       break;
@@ -296,6 +339,8 @@ function handle(msg: ToWorker) {
         anchorTime = now;
       }
       bpm = msg.bpm;
+      // Clicks sent at the old tempo are at the wrong moments now: send them again.
+      if (playing) clearClicks();
       break;
     case 'panic':
       stop();
@@ -326,8 +371,10 @@ for (;;) {
   while ((msg = receiveMessageOnPort(port))) handle(msg.message as ToWorker);
   if (keys) while ((msg = receiveMessageOnPort(keys))) onKey(msg.message as KeyMessage);
   const now = performance.now();
-  if (playing) tick(now);
-  else if (now - lastScan > 2000) {
+  if (playing) {
+    tick(now);
+    if (playing) sendClicks(now);
+  } else if (now - lastScan > 2000) {
     // Find devices plugged in or out while stopped. Skipped during playback
     // so a slow CoreMIDI enumeration can never delay a note.
     lastScan = now;

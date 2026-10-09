@@ -33,7 +33,8 @@ import { McpServers, type ServerStatus } from './mcp.ts';
 import { Player } from './player.ts';
 import { describePorts, missingOutputs } from './ports.ts';
 import { overdub, Take } from './recorder.ts';
-import { clickEvents, clickSettings, outputsOf, renderPattern, renderSong, withClick } from './render.ts';
+import { type ClickPatch, describeClick } from './recorder.ts';
+import { clickEvents, clickSettings, outputsOf, renderPattern, renderSong, SPEAKERS, withClick } from './render.ts';
 
 const context = BACKGROUND_CONTEXT;
 
@@ -136,10 +137,11 @@ export interface StudioApi {
   /** A copy of the current version to try something in, optionally named. */
   readonly fork: (name?: string) => Effect.Effect<string>;
   /**
-   * The metronome click: when it sounds ("record", "always", "off"), on which
-   * channel, and to which output ("" for the played track's). Saved with the song.
+   * The metronome click: when it sounds ("record", "always", "off"), and
+   * where: the speakers, or MIDI on a channel of an output ("" for the played
+   * track's); a speaker click's offset in ms. Saved with the song.
    */
-  readonly setClick: (patch: { when?: 'record' | 'always' | 'off'; channel?: number; port?: string }) => Effect.Effect<string>;
+  readonly setClick: (patch: ClickPatch) => Effect.Effect<string>;
   /** Give the session a name, shown in the footer and --resume, and taken by --session. */
   readonly rename: (title: string) => Effect.Effect<string>;
   /** Every version, as a tree. */
@@ -314,21 +316,36 @@ const make = (which: Which) =>
       const track = song.tracks.find((t) => t.number === pattern?.track) ?? song.tracks.find((t) => t.clips.some((c) => c.pattern === patternId));
       return track?.port ?? defaultPort(song);
     };
+    /**
+     * Where the click goes when it sounds: to the speakers (opening them the first
+     * time), unless set to MIDI or the speakers can't play, then MIDI.
+     */
+    const resolveClick = (song: SongDraft, fallbackPort: string, sounding: boolean) =>
+      Effect.gen(function* () {
+        const wanted = clickSettings(song, fallbackPort);
+        if (!sounding || wanted.out !== SPEAKERS) return { ...wanted, device: null as string | null, fellBack: null as string | null };
+        const speakers = yield* player.speakers;
+        if ('unavailable' in speakers) return { ...clickSettings(song, fallbackPort, false), device: null, fellBack: speakers.unavailable };
+        yield* player.setClickOffset(wanted.offset);
+        return { ...wanted, device: speakers.device, fellBack: null };
+      });
     /** One pattern looping, with the click when recording (or always, if set so). */
-    const renderLoop = (song: SongDraft, patternId: string, recording: boolean) => {
-      const rendered = renderPattern(song, patternId, defaultPort(song));
-      const click = clickSettings(song, patternOutput(song, patternId));
-      const on = click.when === 'always' || (click.when === 'record' && recording);
-      return on ? withClick(rendered, clickEvents(song, rendered.length, click.out, click.channel)) : rendered;
-    };
+    const renderLoop = (song: SongDraft, patternId: string, recording: boolean) =>
+      Effect.gen(function* () {
+        const rendered = renderPattern(song, patternId, defaultPort(song));
+        const when = clickSettings(song, defaultPort(song)).when;
+        const on = when === 'always' || (when === 'record' && recording);
+        const click = yield* resolveClick(song, patternOutput(song, patternId), on);
+        return { rendered: on ? withClick(rendered, clickEvents(song, rendered.length, click.out, click.channel)) : rendered, click };
+      });
     /** Bars of the song, with the click if it is set to always sound. */
-    const renderBars = (song: SongDraft, range: PlayRange) => {
-      const rendered = renderSong(song, range, defaultPort(song));
-      const click = clickSettings(song, defaultPort(song));
-      return click.when === 'always'
-        ? withClick(rendered, clickEvents(song, rendered.length, click.out, click.channel, (range.fromBar - 1) * beatsPerBar(song)))
-        : rendered;
-    };
+    const renderBars = (song: SongDraft, range: PlayRange) =>
+      Effect.gen(function* () {
+        const rendered = renderSong(song, range, defaultPort(song));
+        const on = clickSettings(song, defaultPort(song)).when === 'always';
+        const click = yield* resolveClick(song, defaultPort(song), on);
+        return on ? withClick(rendered, clickEvents(song, rendered.length, click.out, click.channel, (range.fromBar - 1) * beatsPerBar(song))) : rendered;
+      });
 
     /** A new song, from an edit or another version: show it, and play it if playing. */
     const songChanged = (song: SongDraft) =>
@@ -340,7 +357,7 @@ const make = (which: Which) =>
         // Heard while playing: render the same bars (or pattern) again; the player continues where it is.
         const { playing, range, pattern } = before.transport;
         if (playing && (range || pattern)) {
-          const rendered = pattern ? renderLoop(song, pattern, before.transport.recording !== null) : renderBars(song, range!);
+          const rendered = pattern ? (yield* renderLoop(song, pattern, before.transport.recording !== null)).rendered : yield* renderBars(song, range!);
           yield* player.load(rendered, pattern !== null || range!.loop);
           if (song.bpm !== before.song.bpm) yield* player.setBpm(song.bpm);
         }
@@ -437,7 +454,7 @@ const make = (which: Which) =>
     const play = (range: PlayRange) =>
       Effect.gen(function* () {
         const { song, transport } = yield* SubscriptionRef.get(view);
-        const rendered = renderBars(song, range);
+        const rendered = yield* renderBars(song, range);
         if (rendered.length === 0) {
           return range.fromBar > 1 || range.toBar !== undefined
             ? `Nothing to play in bar ${range.fromBar}${range.toBar ? `-${range.toBar}` : ' onwards'}.`
@@ -475,7 +492,7 @@ const make = (which: Which) =>
         if (!pattern) return `No pattern "${ref}"; patterns: ${song.patterns.map((p) => `${p.id} (${p.name})`).join(', ') || 'none yet'}.`;
         // Already recording into it: the take goes on rather than restarting (which would end it).
         if (recordingInto() === pattern.id) return `Already recording into ${pattern.id}: keep playing. /stop ends the take.`;
-        const rendered = renderLoop(song, pattern.id, false);
+        const { rendered } = yield* renderLoop(song, pattern.id, false);
         if (!pattern.notes.length) return `${pattern.id} "${pattern.name}" has no notes to play.`;
         yield* update({ transport: { ...transport, range: null, pattern: pattern.id } });
         yield* player.load(rendered, true);
@@ -612,15 +629,20 @@ const make = (which: Which) =>
           kept: 0,
         });
         yield* update({ transport: { ...transport, range: null, pattern: pattern.id, recording: { pattern: pattern.id, countingIn: true, pass: 0 } } });
-        yield* player.load(renderLoop(song, pattern.id, true), true);
+        const { rendered, click } = yield* renderLoop(song, pattern.id, true);
+        yield* player.load(rendered, true);
         yield* player.play(song.bpm, pattern.lengthBeats - countIn, currentTake);
         const inputs = transport.inputs.length ? `from ${transport.inputs.join(', ')}` : 'but no keyboard is connected';
-        const click = clickSettings(song, patternOutput(song, pattern.id));
         const state = yield* SubscriptionRef.get(player.state);
+        const midiClick = `a rim on channel ${click.channel} of ${state.connected[click.out] ?? `"${click.out}" (not connected)`}${click.channel === 10 ? ', so a drum sound there plays it' : ''}`;
         const clickText =
           click.when === 'off'
             ? ' No click (/click record turns it on).'
-            : ` Click: a rim on channel ${click.channel} of ${state.connected[click.out] ?? `"${click.out}" (not connected)`}${click.channel === 10 ? ', so a drum sound there plays it' : ''}; /click changes it.`;
+            : click.device
+              ? ` Click through ${click.device}; /click changes it.`
+              : click.fellBack
+                ? ` The speakers can't play the click (${click.fellBack}), so it's ${midiClick}.`
+                : ` Click: ${midiClick}; /click changes it.`;
         return `Recording into ${pattern.id} "${pattern.name}" ${inputs}: ${countIn === bar ? 'a bar' : `${countIn} beats`} of count-in, then each pass adds what you play${quantize ? `, snapped to ${quantize === 0.25 ? '16ths' : quantize === 0.5 ? '8ths' : `${quantize} beats`}` : ''}. /stop ends it.${clickText}${yield* unheard(song, pattern.id)}`;
       });
 
@@ -780,21 +802,25 @@ const make = (which: Which) =>
       }),
       setClick: (patch) =>
         Effect.gen(function* () {
+          // Nothing asked: say what it is, without writing it into the song.
+          if (!Object.keys(patch).length) return describeClick((yield* SubscriptionRef.get(view)).song.click ?? { when: 'record', channel: 10 });
           const text = yield* Effect.tryPromise({
             try: () =>
               current.commit(
                 (tx) =>
                   applySongEdit(tx, current.id, (song) =>
                     Effect.sync(() => {
-                      const was = song.click ?? { when: 'record' as const, channel: 10 };
-                      const next = { when: patch.when ?? was.when, channel: patch.channel ?? was.channel, ...(was.port ? { port: was.port } : {}) };
+                      const next = { ...(song.click ?? { when: 'record' as const, channel: 10 }) };
+                      if (patch.when) next.when = patch.when;
+                      if (patch.to) next.to = patch.to;
+                      if (patch.channel !== undefined) next.channel = patch.channel;
+                      if (patch.offset !== undefined) next.offset = patch.offset;
                       if (patch.port !== undefined) {
                         if (patch.port.trim()) next.port = patch.port.trim();
                         else delete next.port;
                       }
                       song.click = next;
-                      const where = `channel ${next.channel} of ${next.port ? `the output matching "${next.port}"` : "the played track's output"}`;
-                      return next.when === 'off' ? 'Click off.' : `Click ${next.when === 'always' ? 'always on' : 'on while recording'}: a rim on ${where}.`;
+                      return describeClick(next);
                     }),
                   ),
                 context,

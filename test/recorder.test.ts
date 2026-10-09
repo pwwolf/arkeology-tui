@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { overdub, parseClickArgs, parseRecordArgs, Take } from '../src/recorder.ts';
+import { describeClick, overdub, parseClickArgs, parseRecordArgs, Take } from '../src/recorder.ts';
 
 const on = (pitch: number, velocity = 100) => [0x90, pitch, velocity];
 const off = (pitch: number) => [0x80, pitch, 64];
@@ -117,6 +117,15 @@ test('reading /record: an existing pattern, or a new one with its length, track 
 test('reading /click', () => {
   assert.deepEqual(parseClickArgs(''), {});
   assert.deepEqual(parseClickArgs('off'), { when: 'off' });
-  assert.deepEqual(parseClickArgs('always 10 arkeology synth'), { when: 'always', channel: 10, port: 'arkeology synth' });
-  assert.deepEqual(parseClickArgs('track'), { port: '' });
+  assert.deepEqual(parseClickArgs('speakers offset -12'), { to: 'speakers', offset: -12 });
+  assert.deepEqual(parseClickArgs('midi'), { to: 'midi' });
+  // A channel or an output means MIDI.
+  assert.deepEqual(parseClickArgs('always 10 arkeology synth'), { when: 'always', channel: 10, to: 'midi', port: 'arkeology synth' });
+  assert.deepEqual(parseClickArgs('track'), { port: '', to: 'midi' });
+});
+
+test('describing the click', () => {
+  assert.equal(describeClick({ when: 'record', channel: 10 }), "Click on while recording, through the computer's speakers.");
+  assert.equal(describeClick({ when: 'always', to: 'speakers', channel: 10, offset: 8 }), "Click always on, through the computer's speakers, 8 ms later.");
+  assert.equal(describeClick({ when: 'record', to: 'midi', channel: 10, port: 'ark' }), 'Click on while recording: a rim on channel 10 of the output matching "ark".');
 });

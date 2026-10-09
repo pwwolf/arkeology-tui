@@ -103,23 +103,56 @@ export function overdub(existing: readonly Note[], played: readonly Note[]): Not
   return [...existing, ...played.filter((n) => !seen.has(key(n)))].sort((a, b) => a.start - b.start || a.pitch - b.pitch);
 }
 
+export interface ClickPatch {
+  when?: 'record' | 'always' | 'off';
+  to?: 'speakers' | 'midi';
+  channel?: number;
+  /** Part of a MIDI output's name; "" for the played track's output. */
+  port?: string;
+  /** Milliseconds to move the speaker click (negative: earlier). */
+  offset?: number;
+}
+
 /**
- * What "/click" was asked: "off", "record" or "always"; a channel (1-16); an
- * output by part of its name, or "track" for the played track's.
+ * What "/click" was asked: "off", "record" or "always"; "speakers" or "midi";
+ * "offset -10" (ms); a channel (1-16) or an output by part of its name, or
+ * "track" for the played track's, which mean MIDI.
  */
-export function parseClickArgs(arg: string): { when?: 'record' | 'always' | 'off'; channel?: number; port?: string } {
-  const out: { when?: 'record' | 'always' | 'off'; channel?: number; port?: string } = {};
+export function parseClickArgs(arg: string): ClickPatch {
+  const out: ClickPatch = {};
   const rest: string[] = [];
-  for (const w of arg.split(/\s+/).filter(Boolean)) {
+  const words = arg.split(/\s+/).filter(Boolean);
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
     const lower = w.toLowerCase();
     if (lower === 'off' || lower === 'record' || lower === 'always') out.when = lower;
     else if (lower === 'on') out.when = 'record';
-    else if (/^\d+$/.test(w) && Number(w) >= 1 && Number(w) <= 16) out.channel = Number(w);
-    else if (lower === 'track' || lower === 'default') out.port = '';
-    else rest.push(w);
+    else if (lower === 'speakers' || lower === 'speaker' || lower === 'midi') out.to = lower === 'midi' ? 'midi' : 'speakers';
+    else if (lower === 'offset' && /^[+-]?\d+(\.\d+)?(ms)?$/i.test(words[i + 1] ?? '')) out.offset = Math.max(-500, Math.min(500, parseFloat(words[++i])));
+    else if (/^\d+$/.test(w) && Number(w) >= 1 && Number(w) <= 16) {
+      out.channel = Number(w);
+      out.to = 'midi';
+    } else if (lower === 'track' || lower === 'default') {
+      out.port = '';
+      out.to = 'midi';
+    } else rest.push(w);
   }
-  if (rest.length) out.port = rest.join(' ');
+  if (rest.length) {
+    out.port = rest.join(' ');
+    out.to = 'midi';
+  }
   return out;
+}
+
+/** A click setting, for the user. */
+export function describeClick(click: { when: 'record' | 'always' | 'off'; to?: 'speakers' | 'midi'; channel: number; port?: string; offset?: number }): string {
+  if (click.when === 'off') return 'Click off.';
+  const when = click.when === 'always' ? 'always on' : 'on while recording';
+  if ((click.to ?? 'speakers') === 'speakers') {
+    const offset = click.offset ? `, ${Math.abs(click.offset)} ms ${click.offset < 0 ? 'earlier' : 'later'}` : '';
+    return `Click ${when}, through the computer's speakers${offset}.`;
+  }
+  return `Click ${when}: a rim on channel ${click.channel} of ${click.port ? `the output matching "${click.port}"` : "the played track's output"}.`;
 }
 
 export interface RecordArgs {

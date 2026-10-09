@@ -85,14 +85,18 @@ export const Song = Schema.Struct({
   /** Part of the name of the MIDI output tracks play to unless they name their own; the studio default when absent. */
   port: Schema.optional(Schema.String),
   /**
-   * The metronome click: when it sounds (while recording, by default), on which
-   * channel (10, the drum channel) and output (the played track's, by default).
+   * The metronome click: when it sounds (while recording, by default) and
+   * where: the computer's speakers (the default), or MIDI, on a channel (10,
+   * the drum channel) of an output (the played track's, by default). `offset`
+   * moves the speaker click, in milliseconds (negative: earlier).
    */
   click: Schema.optional(
     Schema.Struct({
       when: Schema.Literals(['record', 'always', 'off']),
+      to: Schema.optional(Schema.Literals(['speakers', 'midi'])),
       channel: Channel,
       port: Schema.optional(Schema.String),
+      offset: Schema.optional(Schema.Finite.check(between(-500, 500))),
     }),
   ),
   tracks: Schema.Array(Track),

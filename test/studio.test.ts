@@ -13,7 +13,8 @@ import { Effect, Layer, PubSub, Stream, SubscriptionRef } from 'effect';
 import { AppConfig } from '../src/config.ts';
 import { McpServers } from '../src/mcp.ts';
 import { Models } from '../src/models.ts';
-import { Player, type PlayerApi, type PlayerState, type RecordEvent } from '../src/player.ts';
+import { Player, type PlayerApi, type PlayerState, type RecordEvent, type Speakers } from '../src/player.ts';
+import { SPEAKERS } from '../src/render.ts';
 import { Sessions } from '../src/sessions.ts';
 import { resolve } from '../src/catalog.ts';
 import { Studio, type StudioView } from '../src/studio.ts';
@@ -167,9 +168,9 @@ test('a hand edit is saved like any other, and the next message tells the agent'
 });
 
 /** A stand-in player: remembers the take Studio starts, and lets a test push recording events. */
-function fakePlayer(name: string) {
+function fakePlayer(name: string, speakers: Speakers = { device: 'Test Speakers', latencyMs: 5 }) {
   const events = Effect.runSync(PubSub.unbounded<RecordEvent>());
-  const fake = { take: undefined as number | undefined, loaded: [] as readonly { data: readonly number[]; out: string }[] };
+  const fake = { take: undefined as number | undefined, loaded: [] as readonly { data: readonly number[]; out: string }[], offset: 0 };
   const state = Effect.runSync(SubscriptionRef.make<PlayerState>({ playing: false, beat: 0, ports: [], connected: {}, inputs: ['test keys'] }));
   const player: PlayerApi = {
     state,
@@ -182,6 +183,8 @@ function fakePlayer(name: string) {
     play: (_bpm, _from, record) => Effect.sync(() => void (fake.take = record)),
     setBpm: () => Effect.void,
     stop: Effect.void,
+    speakers: Effect.succeed(speakers),
+    setClickOffset: (ms) => Effect.sync(() => void (fake.offset = ms)),
   };
   const models = createModels();
   models.setProvider(faux.provider);
@@ -281,33 +284,58 @@ test('a running take is not ended by playing its pattern or by the agent', async
   );
 });
 
-test('the click sounds while recording, on channel 10 of the track\'s output, and can be turned off or always on', async () => {
+test('the click sounds through the speakers while recording, and can go to MIDI, be turned off or always on', async () => {
   const { layer, fake, push } = fakePlayer('click');
   await Effect.runPromise(
     Effect.gen(function* () {
       const studio = yield* Studio;
       yield* turn(studio, 'a synth track', [['set_track', { track: 1, port: 'arkeology', sendProgram: false }]]);
-      const clicks = () => fake.loaded.filter((e) => e.data[0] === 0x99 && e.data[1] === 37);
+      const clicks = () => fake.loaded.filter((e) => e.data[1] === 37 && (e as { click?: boolean }).click);
       const notes = [{ pitch: 60, start: 0, duration: 1, velocity: 90 }];
-      // Recording a 2-bar pattern: 8 clicks, to the track's output.
-      yield* studio.recordNew({ bars: 2, track: 1 });
+      const takeEnds = () =>
+        Effect.gen(function* () {
+          yield* push({ type: 'take-end', take: fake.take!, beat: 0 });
+          for (let i = 0; i < 50 && (yield* SubscriptionRef.get(studio.view)).transport.recording; i++) yield* Effect.sleep('20 millis');
+        });
+      // Recording a 2-bar pattern: 8 clicks, through the speakers.
+      assert.match(yield* studio.recordNew({ bars: 2, track: 1 }), /Click through Test Speakers;/);
       assert.equal(clicks().length, 8);
-      assert.ok(clicks().every((e) => e.out === 'arkeology'));
-      yield* push({ type: 'take-end', take: fake.take!, beat: 0 });
-      for (let i = 0; i < 50 && (yield* SubscriptionRef.get(studio.view)).transport.recording; i++) yield* Effect.sleep('20 millis');
+      assert.ok(clicks().every((e) => e.out === SPEAKERS));
+      yield* takeEnds();
       // Playing a pattern normally: no click.
       yield* studio.setPatternNotes('p1', notes);
       yield* studio.playPattern('p1');
       assert.equal(clicks().length, 0);
+      // MIDI: a rim on channel 10 of the track's output; the offset is for the speakers.
+      assert.equal(yield* studio.setClick({ to: 'midi' }), "Click on while recording: a rim on channel 10 of the played track's output.");
+      yield* studio.record('p1');
+      assert.ok(clicks().length === 8 && clicks().every((e) => e.out === 'arkeology' && e.data[0] === 0x99));
+      yield* takeEnds();
+      assert.equal(yield* studio.setClick({ to: 'speakers', offset: -10 }), "Click on while recording, through the computer's speakers, 10 ms earlier.");
+      yield* studio.record('p1');
+      assert.equal(fake.offset, -10);
+      yield* takeEnds();
       // Off: none while recording either. Always: on ordinary playback too.
       assert.equal(yield* studio.setClick({ when: 'off' }), 'Click off.');
       yield* studio.record('p1');
       assert.equal(clicks().length, 0);
-      yield* push({ type: 'take-end', take: fake.take!, beat: 0 });
-      for (let i = 0; i < 50 && (yield* SubscriptionRef.get(studio.view)).transport.recording; i++) yield* Effect.sleep('20 millis');
-      assert.match(yield* studio.setClick({ when: 'always', channel: 10 }), /^Click always on: a rim on channel 10 of the played track's output\.$/);
+      yield* takeEnds();
+      yield* studio.setClick({ when: 'always' });
       yield* studio.playPattern('p1');
       assert.equal(clicks().length, 8);
+    }).pipe(Effect.scoped, Effect.provide(layer)),
+  );
+});
+
+test("when the speakers can't play the click, it goes to MIDI instead, and recording says so", async () => {
+  const { layer, fake } = fakePlayer('no speakers', { unavailable: 'no audio device' });
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const studio = yield* Studio;
+      yield* turn(studio, 'a synth track', [['set_track', { track: 1, port: 'arkeology', sendProgram: false }]]);
+      const text = yield* studio.recordNew({ bars: 1, track: 1 });
+      assert.match(text, /The speakers can't play the click \(no audio device\), so it's a rim on channel 10/);
+      assert.ok(fake.loaded.some((e) => e.out === 'arkeology' && e.data[0] === 0x99 && e.data[1] === 37));
     }).pipe(Effect.scoped, Effect.provide(layer)),
   );
 });

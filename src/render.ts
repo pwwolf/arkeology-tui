@@ -9,6 +9,8 @@
 
 import { type Point, valueAt } from './automation.ts';
 export { soundsDuringCountIn } from './countin.ts';
+import { SPEAKERS } from './schedule.ts';
+export { SPEAKERS };
 import { beatsPerBar, type Song, type SongDraft } from './song.ts';
 
 /** How finely a ramp is followed, in beats; a CC is only sent when its 0-127 value changes. */
@@ -108,17 +110,26 @@ function ccRamp(points: readonly Point[], clipEnd: number): Point[] {
   return out;
 }
 
-/** Every output a song plays to: the default, each track's own, and the click's. */
+/** Every output a song plays to: the default, each track's own, and a MIDI click's. */
 export function outputsOf(song: Song | SongDraft, defaultPort: string): string[] {
-  return [...new Set([defaultPort, ...song.tracks.flatMap((t) => (t.port ? [t.port] : [])), ...(song.click?.port ? [song.click.port] : [])])];
+  const click = song.click?.to === 'midi' && song.click.port ? [song.click.port] : [];
+  return [...new Set([defaultPort, ...song.tracks.flatMap((t) => (t.port ? [t.port] : [])), ...click])];
 }
 
 /** The click: a rim (GM drum note 37) on every beat, louder on each bar's first. */
 export const CLICK_NOTE = 37;
 
-/** Where the click goes: its own settings, else channel 10 of `fallbackPort`. */
-export function clickSettings(song: Song | SongDraft, fallbackPort: string) {
-  return { when: song.click?.when ?? 'record', channel: song.click?.channel ?? 10, out: song.click?.port ?? fallbackPort };
+/**
+ * Where the click goes: the speakers (SPEAKERS) unless set to MIDI or the
+ * speakers can't be used; MIDI goes to its own output, else `fallbackPort`,
+ * on its channel, else 10.
+ */
+export function clickSettings(song: Song | SongDraft, fallbackPort: string, speakers = true) {
+  const when = song.click?.when ?? 'record';
+  const channel = song.click?.channel ?? 10;
+  const wanted = song.click?.to ?? 'speakers';
+  const out = wanted === 'speakers' && speakers ? SPEAKERS : (song.click?.port ?? fallbackPort);
+  return { when, channel, out, wanted, offset: song.click?.offset ?? 0 };
 }
 
 /**

@@ -1,10 +1,16 @@
-// The main thread's handle on the MIDI clock thread.
+// The main thread's handle on the MIDI clock thread, the MIDI input thread,
+// and the speaker thread that plays the metronome through the computer's
+// speakers (started the first time a click is meant to go there).
 
 import { MessageChannel, Worker } from 'node:worker_threads';
 import { Context, Effect, Layer, PubSub, type Scope, Stream, SubscriptionRef } from 'effect';
 import type { FromInput, ToInput } from './midi-in-worker.ts';
 import type { FromWorker, ToWorker } from './player-worker.ts';
 import type { Rendered } from './render.ts';
+import type { FromSpeaker, ToSpeaker } from './speaker-worker.ts';
+
+/** The speaker click's output, once opened: the device it plays on, or why it couldn't. */
+export type Speakers = { readonly device: string; readonly latencyMs: number } | { readonly unavailable: string };
 
 export interface PlayerState {
   readonly playing: boolean;
@@ -43,6 +49,10 @@ export interface PlayerApi {
   readonly subscribeRecords: Effect.Effect<PubSub.Subscription<RecordEvent>, never, Scope.Scope>;
   /** Don't listen to inputs whose name contains any of these (ark-tui's own outputs). */
   readonly excludeInputs: (names: readonly string[]) => Effect.Effect<void>;
+  /** Open the speakers for the click, the first time (waiting for them), and say how that went. */
+  readonly speakers: Effect.Effect<Speakers>;
+  /** Move the speaker click by this many milliseconds (negative: earlier). */
+  readonly setClickOffset: (ms: number) => Effect.Effect<void>;
   readonly setBpm: (bpm: number) => Effect.Effect<void>;
   readonly stop: Effect.Effect<void>;
 }
@@ -60,13 +70,15 @@ export class Player extends Context.Service<Player, PlayerApi>()('ark/Player') {
       const wakeBuffer = new SharedArrayBuffer(4);
       const wake = new Int32Array(wakeBuffer);
 
-      // The input thread hands keyboard messages straight to the clock thread.
+      // The input thread hands keyboard messages straight to the clock thread,
+      // and the clock thread hands speaker clicks straight to the speaker thread.
       const channel = new MessageChannel();
+      const clicks = new MessageChannel();
       const worker = yield* Effect.acquireRelease(
         Effect.sync(() => {
           const w = new Worker(new URL('./player-worker.ts', import.meta.url), {
-            workerData: { wake: wakeBuffer, keys: channel.port1 },
-            transferList: [channel.port1],
+            workerData: { wake: wakeBuffer, keys: channel.port1, speaker: clicks.port1 },
+            transferList: [channel.port1, clicks.port1],
           });
           // The clock loop never yields to the event loop, so it must not keep the process alive.
           w.unref();
@@ -129,6 +141,41 @@ export class Player extends Context.Service<Player, PlayerApi>()('ark/Player') {
           }),
       );
 
+      // The speaker thread, started on first use; released first (finalizers run in
+      // reverse), closing its audio stream before it goes.
+      const speaker = { worker: null as Worker | null, opened: null as Promise<Speakers> | null, offset: 0 };
+      yield* Effect.addFinalizer(() =>
+        Effect.gen(function* () {
+          const w = speaker.worker;
+          if (!w) return;
+          yield* Effect.callback<void>((resume) => {
+            w.on('message', (m: FromSpeaker) => m.type === 'closed' && resume(Effect.void));
+            w.postMessage({ type: 'close' } satisfies ToSpeaker);
+          }).pipe(Effect.timeout('1 second'), Effect.ignore);
+          yield* Effect.promise(() => w.terminate());
+        }),
+      );
+      const openSpeakers = () =>
+        new Promise<Speakers>((resolve) => {
+          const w = new Worker(new URL('./speaker-worker.ts', import.meta.url), {
+            workerData: { clicks: clicks.port2 },
+            transferList: [clicks.port2],
+          });
+          w.unref();
+          speaker.worker = w;
+          w.postMessage({ type: 'offset', ms: speaker.offset } satisfies ToSpeaker);
+          w.on('message', (m: FromSpeaker) => {
+            if (m.type === 'ready') resolve({ device: m.device, latencyMs: m.latencyMs });
+            else if (m.type === 'unavailable') resolve({ unavailable: m.message });
+          });
+          w.on('error', (e: Error) => {
+            resolve({ unavailable: e.message });
+            run(PubSub.publish(errors, `the speaker click thread crashed: ${e.message}`));
+          });
+          // Opening the audio device takes a moment; don't wait forever.
+          setTimeout(() => resolve({ unavailable: "the speakers didn't open in time" }), 3000).unref();
+        });
+
       const api: PlayerApi = {
         state,
         errors: Stream.fromPubSub(errors),
@@ -149,6 +196,13 @@ export class Player extends Context.Service<Player, PlayerApi>()('ark/Player') {
           ),
         subscribeRecords: PubSub.subscribe(records),
         excludeInputs: (names) => Effect.sync(() => input.postMessage({ type: 'exclude', names } satisfies ToInput)),
+        speakers: Effect.promise(() => (speaker.opened ??= openSpeakers())),
+        setClickOffset: (ms) =>
+          Effect.sync(() => {
+            if (ms === speaker.offset) return;
+            speaker.offset = ms;
+            speaker.worker?.postMessage({ type: 'offset', ms } satisfies ToSpeaker);
+          }),
         setBpm: (bpm) => send({ type: 'bpm', bpm }),
         stop: send({ type: 'stop' }).pipe(Effect.andThen(SubscriptionRef.update(state, (s) => ({ ...s, playing: false })))),
       };
