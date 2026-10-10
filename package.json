@@ -7,6 +7,7 @@
   "engines": {
     "node": ">=24"
   },
+  "packageManager": "pnpm@11.4.0",
   "bin": {
     "ark-tui": "src/main.ts"
   },
@@ -14,17 +15,17 @@
     "start": "node src/main.ts",
     "test": "node --test 'test/**/*.test.ts'",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "check": "npm run typecheck && npm test"
+    "check": "pnpm typecheck && pnpm test"
   },
   "dependencies": {
-    "@earendil-works/chord": "^1.0.0",
-    "@earendil-works/pi-ai": "^1.0.0",
-    "@earendil-works/pi-durable": "^1.0.0",
-    "@earendil-works/pi-mcp": "^1.0.0",
-    "@earendil-works/pi-tui": "^1.0.0",
-    "@effect/platform-node": "^4.0.0",
+    "@earendil-works/chord": "^1.1.0",
+    "@earendil-works/pi-ai": "^1.1.0",
+    "@earendil-works/pi-durable": "^1.1.0",
+    "@earendil-works/pi-mcp": "^1.1.0",
+    "@earendil-works/pi-tui": "^1.1.0",
+    "@effect/platform-node": "~4.0.2",
     "@julusian/midi": "^3.8.1",
-    "effect": "^4.0.0"
+    "effect": "^4.0.2"
   },
   "devDependencies": {
     "@types/node": "^26.6.4",

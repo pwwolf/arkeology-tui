@@ -7,13 +7,15 @@ ark-tui is a terminal music composer: you talk to an embedded agent, it edits a 
 ## Commands
 
 ```sh
-npm start                          # new session (needs OPENROUTER_API_KEY in env or .env)
-npm start -- --continue            # the most recently used session; --resume picks one, --new <name> starts a named one
-npm run check                      # typecheck + all tests; keep green
-npm run typecheck
+pnpm start                         # new session (needs OPENROUTER_API_KEY in env or .env)
+pnpm start --continue              # the most recently used session; --resume picks one, --new <name> starts a named one
+pnpm check                         # typecheck + all tests; keep green
+pnpm typecheck
 node --test test/automation.test.ts                    # one test file
 node --test --test-name-pattern='split' test/automation.test.ts
 ```
+
+Dependencies are managed with pnpm 11 (pinned in `packageManager` and `mise.toml`). Install scripts run only for the packages listed under `allowBuilds` in `pnpm-workspace.yaml` (the MIDI and audio addons); a new dependency with a native addon must be added there, and a clean install (`rm -rf node_modules && pnpm install`) reruns them. pnpm also holds back releases younger than a day.
 
 TypeScript runs directly on Node 26 through type stripping: no build step, import local files with their `.ts` extension, and no enums, namespaces or parameter properties.
 

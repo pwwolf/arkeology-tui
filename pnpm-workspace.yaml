@@ -1,0 +1,8 @@
+# Install scripts run only for these: the MIDI and audio addons fetch or
+# build their native code. The others' scripts aren't needed to run ark-tui.
+allowBuilds:
+  '@julusian/midi': true
+  audify: true
+  '@google/genai': false
+  esbuild: false
+  protobufjs: false

@@ -19,17 +19,17 @@ it directly.
 
 ## Run it
 
-Needs Node 26 (`mise install`) and an [OpenRouter](https://openrouter.ai) key.
+Needs Node 26 and pnpm 11 (`mise install` sets up both) and an [OpenRouter](https://openrouter.ai) key.
 
 ```sh
-npm install
+pnpm install
 echo 'OPENROUTER_API_KEY=sk-or-...' > .env
-npm start                         # a new session
-npm start -- --new "Acid Jam"     # a new session with a name
-npm start -- --resume             # pick a session from a list
-npm start -- --continue           # the most recently used session, as you left it
-npm start -- --session "Acid Jam" # an existing session, by its name or file name
-npm run check                     # typecheck + tests
+pnpm start                        # a new session
+pnpm start --new "Acid Jam"       # a new session with a name
+pnpm start --resume               # pick a session from a list
+pnpm start --continue             # the most recently used session, as you left it
+pnpm start --session "Acid Jam"   # an existing session, by its name or file name
+pnpm check                        # typecheck + tests
 ```
 
 While anything plays, a metronome runs along the top: the tempo, a pendulum
