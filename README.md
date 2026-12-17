@@ -14,8 +14,8 @@ they play. As the song grows, bars get narrower, down to two bars per character;
 longer song scrolls. Over the song panel, the mouse wheel scrolls tracks (the
 panel takes at most 40% of the screen) and shift+wheel or a sideways scroll
 moves through the bars. `/view 17-32` zooms in. While playing, the view pages
-along with the playhead. The agent edits it with tools; you never touch
-it directly.
+along with the playhead. The agent edits it with tools, and you can edit
+patterns by hand or play them in from a keyboard.
 
 ## Run it
 
@@ -43,9 +43,10 @@ that exist: a name that matches none fails and lists the sessions there are.
 A new session you quit without using is not kept.
 
 Keys: <kbd>enter</kbd> sends (while the agent works, it steers the current
-turn), <kbd>esc</kbd> stops the agent, `/model sonnet` picks a model,
-<kbd>ctrl+c</kbd> quits. Your work is saved as you go; `--continue` brings it
-back.
+turn), <kbd>esc</kbd> stops the agent, <kbd>↑</kbd> recalls earlier prompts
+(the last 100, kept across restarts and shared by every session), `/model
+sonnet` picks a model, <kbd>ctrl+c</kbd> quits. Your work is saved as you go;
+`--continue` brings it back.
 
 ## Strummed guitar
 
@@ -114,6 +115,7 @@ pattern on a grid. <kbd>space</kbd> plays it, looping, from the beginning, and
 | `,` `.` | a coarser or finer grid: beats, 8ths, 16ths, 32nds |
 | <kbd>space</kbd> | play from the beginning (looping), or stop |
 | `p` | play from the cursor (again from there while playing) |
+| `r` | record into this pattern from a MIDI keyboard |
 | `u` `U` | undo, redo |
 | <kbd>esc</kbd> | close (stopping playback it started) |
 
@@ -272,8 +274,8 @@ point (even `kill -9` in the middle of a turn) and `--continue` picks up where
 it stopped. An edit that committed is never applied twice.
 
 The song is a *rewindable* document of the conversation, so a fork of the
-conversation (not exposed in the UI yet) starts with the song as it was at the
-fork point.
+conversation (what `/undo` and `/fork` make) starts with the song as it was at
+the fork point.
 
 ## Code
 
@@ -291,6 +293,7 @@ TypeScript run directly by Node (type stripping), written with
 | `src/resume.ts` | the `--resume` picker |
 | `src/config.ts` | `AppConfig`: `ARK_DATA_DIR`, `ARK_MODEL`, `.env` loading |
 | `src/render.ts` | song → timed MIDI messages for a range of bars, each for its track's output |
+| `src/arrangement.ts` | the song panel's layout: which bars each column shows, and the clips in them |
 | `src/editor.ts` | the pattern editor's grid and edits |
 | `src/patternview.ts` | a pattern for people: where it's used, its notes as a grid or piano roll |
 | `src/guitar.ts` | guitar chord shapes and strumming |
@@ -304,6 +307,9 @@ TypeScript run directly by Node (type stripping), written with
 | `src/player.ts`, `src/player-worker.ts` | `Player` service and the MIDI clock thread |
 | `src/midi-in-worker.ts` | the MIDI input thread: listens to keyboards for recording |
 | `src/recorder.ts` | a take: what was played, turned into notes |
+| `src/countin.ts`, `src/schedule.ts` | what sounds during a count-in; which clicks fall due, for the speakers |
+| `src/clicksound.ts`, `src/speaker-worker.ts` | the click's sound, and the thread that plays it through the speakers |
+| `src/history.ts` | the prompt history, kept across restarts |
 | `src/tui.ts` | the terminal UI (pi-tui) |
 | `src/main.ts` | command line (`effect/cli`) |
 
